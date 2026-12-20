@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""check_pve -- Nagios/LibreNMS plugin for Proxmox VE nodes and clusters.
+
+Checks through the PVE API: IO wait, CPU, memory, storage usage, disk SMART
+health, node services, cluster quorum, ZFS pool health and Ceph health.
+
+--consecutive N only reports a WARNING or CRITICAL after it was seen on N
+checks in a row; until then the check stays OK and says "1/3", "2/3". The
+measured value always goes into the perfdata, so graphs show every spike.
+
+Credentials live in a file, not in the service parameters (LibreNMS keeps the
+parameters in its database, shows them in the web UI and passes them on the
+command line). The node is found from the API itself, so a service only needs
+the mode and its thresholds:
+
+    -m io_wait -w 5 -c 10 --consecutive 3
+
+Parameters of the older check_pve.py (-e, -u, -p, -k, -n) are still accepted.
+
+Exit codes follow the Nagios Plugin Development Guidelines:
+    0 OK   1 WARNING   2 CRITICAL   3 UNKNOWN
+
+LibreNMS notes
+--------------
+* LibreNMS adds "-H <device address>" in front of the service parameters; it is
+  the default API host.
+* LibreNMS joins every output line and splits on the first '|', so the output is
+  always one line and messages never contain '|'.
+* Perfdata names are fixed across languages and states.
+
+Version: 1.0
+Author: Jason Cheng (Jason Tools) <jason@jason.tools>
+https://github.com/jasoncheng7115/jt-lnms-plugins
+"""
+
+import argparse
+import configparser
+import hashlib
+import json
+import os
+import re
+import ssl
+import stat
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+__version__ = "1.0.0"
+
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+STATE_TEXT = {OK: "OK", WARNING: "WARNING", CRITICAL: "CRITICAL", UNKNOWN: "UNKNOWN"}
+
+DEFAULT_CONFIG_PATHS = [
+    "/etc/librenms-checks/pve.ini",
+    "/etc/librenms/pve.ini",
+    os.path.expanduser("~/.pve.ini"),
+]
+DEFAULT_STATE_DIR = "/var/tmp/check_pve"
+
+MODES = ("io_wait", "cpu", "memory", "storage", "disk-health", "services",
+         "cluster", "zfs-health", "ceph-health")
+
+MSG = {
+    "zh-tw": {
+        "io_wait": "IO wait {v:.2f}%",
+        "cpu": "CPU 使用率 {v:.2f}%",
+        "memory": "記憶體使用率 {v:.2f}% ({used} / {total})",
+        "storage": "儲存 {name} 使用率 {v:.2f}% ({used} / {total})",
+        "storage_missing": "沒有儲存 {name}",
+        "storage_inactive": "儲存 {name} 未啟用",
+        "disks_ok": "{n} 顆磁碟健康",
+        "disks_failed": "{k}/{n} 顆磁碟健康檢查未通過：{list}",
+        "disks_unknown": "{k}/{n} 顆磁碟健康狀態不明：{list}",
+        "services_ok": "{n} 個服務都在執行",
+        "services_failed": "{k} 個服務沒有執行：{list}",
+        "cluster_ok": "叢集 {name} 正常，{n} 個節點都在線上",
+        "cluster_offline": "叢集 {name} 有仲裁，但 {k}/{n} 個節點離線：{list}",
+        "cluster_noquorum": "叢集 {name} 失去仲裁",
+        "cluster_none": "沒有叢集設定 (單一節點)",
+        "zfs_ok": "{n} 個 ZFS 集區健康",
+        "zfs_none": "沒有 ZFS 集區",
+        "zfs_bad": "{k}/{n} 個 ZFS 集區不健康：{list}",
+        "zfs_missing": "找不到 ZFS 集區 {name}",
+        "ceph": "Ceph 狀態 {status}",
+        "ceph_checks": "：{list}",
+        "ceph_none": "無法取得 Ceph 狀態，這個叢集可能沒有 Ceph",
+        "pending": " (連續第 {k}/{n} 次 {state}，未達 {n} 次先回 OK)",
+        "node": "節點 {node}：",
+    },
+    "en": {
+        "io_wait": "IO wait {v:.2f}%",
+        "cpu": "CPU usage {v:.2f}%",
+        "memory": "Memory usage {v:.2f}% ({used} / {total})",
+        "storage": "Storage {name} usage {v:.2f}% ({used} / {total})",
+        "storage_missing": "Storage {name} does not exist",
+        "storage_inactive": "Storage {name} is not active",
+        "disks_ok": "All {n} disks are healthy",
+        "disks_failed": "{k} of {n} disks failed the health test: {list}",
+        "disks_unknown": "{k} of {n} disks have unknown health: {list}",
+        "services_ok": "All {n} services are running",
+        "services_failed": "{k} services are not running: {list}",
+        "cluster_ok": "Cluster {name} is healthy, all {n} nodes online",
+        "cluster_offline": "Cluster {name} is quorate, but {k} of {n} nodes are offline: {list}",
+        "cluster_noquorum": "Cluster {name} has lost quorum",
+        "cluster_none": "No cluster configured (single node)",
+        "zfs_ok": "All {n} ZFS pools are healthy",
+        "zfs_none": "No ZFS pools",
+        "zfs_bad": "{k} of {n} ZFS pools are not healthy: {list}",
+        "zfs_missing": "ZFS pool {name} not found",
+        "ceph": "Ceph status {status}",
+        "ceph_checks": ": {list}",
+        "ceph_none": "Could not read the Ceph status; this cluster may not run Ceph",
+        "pending": " ({state} {k} of {n} in a row, held as OK until {n})",
+        "node": "Node {node}: ",
+    },
+}
+
+
+class Unknown(Exception):
+    """Any condition that must end the plugin with UNKNOWN."""
+
+
+def clean(text):
+    """One line, no '|': LibreNMS would read anything after '|' as perfdata."""
+    return re.sub(r"\s+", " ", str(text)).replace("|", "/").strip()
+
+
+def human(nbytes):
+    v = float(nbytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if v < 1024 or unit == "PiB":
+            return f"{v:.0f} {unit}" if unit == "B" else f"{v:.1f} {unit}"
+        v /= 1024
+    return str(nbytes)
+
+
+def perf(label, value, uom="", warn=None, crit=None, lo=None, hi=None):
+    fmt = lambda x: "" if x is None else (f"{x:g}" if isinstance(x, float) else str(x))
+    v = fmt(round(value, 2) if isinstance(value, float) else value)
+    return f"'{label}'={v}{uom};{fmt(warn)};{fmt(crit)};{fmt(lo)};{fmt(hi)}"
+
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+def load_config(path, host):
+    """Return the [default] section merged with a section named after the host."""
+    paths = [path] if path else DEFAULT_CONFIG_PATHS
+    for p in paths:
+        if not os.path.exists(p):
+            if path:
+                raise Unknown(f"credentials file {p} not found")
+            continue
+        st = os.stat(p)
+        if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise Unknown(f"credentials file {p} must not be readable by group or others (chmod 600)")
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(p, encoding="utf-8")
+        except configparser.Error as e:
+            raise Unknown(f"cannot parse {p}: {clean(e)}")
+        conf = dict(cp.defaults())
+        if cp.has_section("default"):
+            conf.update(cp.items("default"))
+        if host and cp.has_section(host):
+            conf.update(cp.items(host))
+        return conf
+    return {}
+
+
+def truthy(v):
+    return str(v).strip().lower() in ("1", "yes", "true", "on")
+
+
+# --------------------------------------------------------------------------
+# PVE API
+# --------------------------------------------------------------------------
+
+class PVE:
+    def __init__(self, host, port, user, password, token, insecure, timeout):
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"                         # bare IPv6 address
+        self.base = f"https://{host}:{port}/api2/json/"
+        self.timeout = timeout
+        self.ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
+        self.headers = {"Accept": "application/json"}
+        if token:
+            self.headers["Authorization"] = f"PVEAPIToken={token}"
+        elif user and password:
+            data = self._call("access/ticket", {"username": user, "password": password})
+            self.headers["Cookie"] = "PVEAuthCookie=" + urllib.parse.quote(data["ticket"])
+        else:
+            raise Unknown("no credentials: set token, or user and password, in the credentials file")
+
+    def _call(self, path, form=None):
+        body = urllib.parse.urlencode(form).encode() if form is not None else None
+        req = urllib.request.Request(self.base + path, data=body, headers=self.headers)
+        try:
+            with urllib.request.urlopen(req, context=self.ctx, timeout=self.timeout) as r:
+                return json.load(r).get("data")
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise Unknown("PVE API: authentication failed (user, password or token)")
+            if e.code == 403:
+                raise Unknown(f"PVE API: permission denied for {path} (the user needs PVEAuditor on /)")
+            reason = e.reason or ""
+            raise Unknown(f"PVE API: HTTP {e.code} {clean(reason)} for {path}")
+        except urllib.error.URLError as e:
+            r = e.reason
+            if isinstance(r, ssl.SSLCertVerificationError):
+                raise Unknown("PVE API: certificate verification failed (use -k or insecure = yes)")
+            raise Unknown(f"PVE API: cannot connect to {self.base}: {clean(r)}")
+        except (TimeoutError, OSError) as e:
+            raise Unknown(f"PVE API: {clean(e) or 'timeout'}")
+        except ValueError:
+            raise Unknown(f"PVE API: invalid JSON from {path}")
+
+    def get(self, path):
+        return self._call(path)
+
+
+def find_node(api, host):
+    """The node that answers the API call is the one flagged local in cluster/status."""
+    status = api.get("cluster/status") or []
+    nodes = [e for e in status if e.get("type") == "node"]
+    for e in nodes:
+        if e.get("local"):
+            return e["name"]
+    for e in nodes:
+        if e.get("ip") == host:
+            return e["name"]
+    listed = api.get("nodes") or []
+    if len(listed) == 1:
+        return listed[0]["node"]
+    raise Unknown("cannot tell which node this is; give it with -n")
+
+
+# --------------------------------------------------------------------------
+# Checks: each returns (state, message, [perfdata])
+# --------------------------------------------------------------------------
+
+def above(value, args):
+    if args.critical is not None and value > args.critical:
+        return CRITICAL
+    if args.warning is not None and value > args.warning:
+        return WARNING
+    return OK
+
+
+def check_percent(api, args, m, key):
+    st = api.get(f"nodes/{args.node}/status")
+    if key in ("wait", "cpu"):
+        if st.get(key) is None:
+            raise Unknown(f"node status has no '{key}' value")
+        v = float(st[key]) * 100
+        label = "wait" if key == "wait" else "cpu"
+        return above(v, args), m["io_wait" if key == "wait" else "cpu"].format(v=v), \
+            [perf(label, v, "%", args.warning, args.critical, 0, 100)]
+    mem = st.get("memory") or {}
+    total, used = float(mem.get("total") or 0), float(mem.get("used") or 0)
+    if not total:
+        raise Unknown("node status has no memory total")
+    v = used / total * 100
+    return above(v, args), m["memory"].format(v=v, used=human(used), total=human(total)), \
+        [perf("memory", v, "%", args.warning, args.critical, 0, 100),
+         perf("memory_used", int(used), "B", None, None, 0, int(total))]
+
+
+def check_storage(api, args, m):
+    if not args.name:
+        raise Unknown("storage mode needs --name <storage>")
+    names = [s.get("storage") for s in api.get(f"nodes/{args.node}/storage") or []]
+    if args.name not in names:
+        return CRITICAL, m["storage_missing"].format(name=args.name, node=args.node), []
+    st = api.get(f"nodes/{args.node}/storage/{urllib.parse.quote(args.name)}/status")
+    if not st.get("active", 1):
+        return CRITICAL, m["storage_inactive"].format(name=args.name), []
+    total, used = float(st.get("total") or 0), float(st.get("used") or 0)
+    if not total:
+        raise Unknown(f"storage {args.name} reports no total size")
+    v = used / total * 100
+    return above(v, args), m["storage"].format(name=args.name, v=v, used=human(used), total=human(total)), \
+        [perf("usage", v, "%", args.warning, args.critical, 0, 100),
+         perf("used", int(used / 1048576), "MB", None, None, 0, int(total / 1048576))]
+
+
+def check_disks(api, args, m):
+    ignore = set(args.ignore_disks or [])
+    disks = [d for d in api.get(f"nodes/{args.node}/disks/list") or []
+             if d.get("devpath", "").replace("/dev/", "") not in ignore]
+    failed, unknown, pd = [], [], []
+    for d in disks:
+        name = d.get("devpath", "?").replace("/dev/", "")
+        health = str(d.get("health", "UNKNOWN")).upper()
+        tag = f"{name} ({d.get('serial') or d.get('model') or '-'})"
+        if health == "UNKNOWN":
+            unknown.append(tag)
+        elif health not in ("PASSED", "OK"):
+            failed.append(f"{tag} {health}")
+        wear = d.get("wearout")
+        if isinstance(wear, (int, float)):
+            pd.append(perf(f"wearout_{name}", int(wear), "%", None, None, 0, 100))
+    n = len(disks)
+    if failed:
+        msg = m["disks_failed"].format(k=len(failed), n=n, list=", ".join(failed))
+        if unknown:
+            msg += "; " + m["disks_unknown"].format(k=len(unknown), n=n, list=", ".join(unknown))
+        return args.failed_state, msg, pd
+    if unknown:
+        return args.unknown_state, m["disks_unknown"].format(k=len(unknown), n=n, list=", ".join(unknown)), pd
+    return OK, m["disks_ok"].format(n=n), pd
+
+
+def check_services(api, args, m):
+    ignore = set(args.ignore_services or [])
+    # corosync is enabled on every node but only runs once the node is in a cluster.
+    if not any(e.get("type") == "cluster" for e in api.get("cluster/status") or []):
+        ignore.add("corosync")
+    svcs = [s for s in api.get(f"nodes/{args.node}/services") or [] if s.get("name") not in ignore]
+    # A unit that is disabled, masked or not installed is not expected to run;
+    # one that systemd marks failed is reported whatever its unit state.
+    want = [s for s in svcs if s.get("unit-state", "enabled") not in ("disabled", "masked", "not-found")
+            or s.get("active-state") == "failed"]
+    bad = [f"{s.get('name')} ({s.get('active-state') if s.get('active-state') == 'failed' else s.get('state')})"
+           for s in want if s.get("state") != "running"]
+    if bad:
+        return CRITICAL, m["services_failed"].format(k=len(bad), list=", ".join(bad)), \
+            [perf("services_down", len(bad), "", None, 0, 0)]
+    return OK, m["services_ok"].format(n=len(want)), [perf("services_down", 0, "", None, 0, 0)]
+
+
+def check_cluster(api, args, m):
+    status = api.get("cluster/status") or []
+    cl = next((e for e in status if e.get("type") == "cluster"), None)
+    nodes = [e for e in status if e.get("type") == "node"]
+    if cl is None:
+        return OK, m["cluster_none"], []
+    name, n = cl.get("name", "?"), len(nodes)
+    offline = [e.get("name", "?") for e in nodes if not e.get("online")]
+    pd = [perf("nodes_total", n, "", None, None, 0), perf("nodes_online", n - len(offline), "", None, None, 0, n)]
+    if not cl.get("quorate"):
+        return CRITICAL, m["cluster_noquorum"].format(name=name), pd
+    if offline:
+        return WARNING, m["cluster_offline"].format(name=name, k=len(offline), n=n, list=", ".join(offline)), pd
+    return OK, m["cluster_ok"].format(name=name, n=n), pd
+
+
+def check_zfs(api, args, m):
+    pools = api.get(f"nodes/{args.node}/disks/zfs") or []
+    if args.name:
+        pools = [p for p in pools if p.get("name") == args.name]
+        if not pools:
+            return CRITICAL, m["zfs_missing"].format(name=args.name), []
+    if not pools:
+        return OK, m["zfs_none"], []
+    bad = [f"{p.get('name')} ({p.get('health')})" for p in pools if str(p.get("health", "")).upper() != "ONLINE"]
+    pd = [perf(f"frag_{p.get('name')}", p["frag"], "%", None, None, 0, 100)
+          for p in pools if isinstance(p.get("frag"), (int, float))]
+    if bad:
+        return CRITICAL, m["zfs_bad"].format(k=len(bad), n=len(pools), list=", ".join(bad)), pd
+    return OK, m["zfs_ok"].format(n=len(pools)), pd
+
+
+def check_ceph(api, args, m):
+    try:
+        data = api.get("cluster/ceph/status") or {}
+    except Unknown:
+        raise Unknown(m["ceph_none"])
+    health = data.get("health") or {}
+    status = health.get("status")
+    if not status:
+        raise Unknown(m["ceph_none"])
+    state = {"HEALTH_OK": OK, "HEALTH_WARN": WARNING, "HEALTH_ERR": CRITICAL}.get(status, UNKNOWN)
+    msg = m["ceph"].format(status=status)
+    checks = health.get("checks") or {}
+    if checks:
+        parts = []
+        for key, c in checks.items():
+            summ = (c.get("summary") or {}).get("message") or key
+            parts.append(f"{key} {summ}" if summ != key else key)
+        msg += m["ceph_checks"].format(list="; ".join(parts))
+    osd = data.get("osdmap") or {}
+    pd = []
+    if "num_osds" in osd:
+        pd = [perf("osd_up", osd.get("num_up_osds", 0), "", None, None, 0, osd["num_osds"]),
+              perf("osd_in", osd.get("num_in_osds", 0), "", None, None, 0, osd["num_osds"])]
+    return state, msg, pd
+
+
+# --------------------------------------------------------------------------
+# Consecutive-failure gate
+# --------------------------------------------------------------------------
+
+def apply_consecutive(args, state, msg, m, key):
+    """Hold WARNING/CRITICAL back as OK until it has been seen N checks in a row.
+
+    The count is reset by an OK result, or when the previous check is older than
+    --max-gap (a check that stopped running for a while must not count). UNKNOWN
+    is passed through and leaves the count alone.
+    """
+    n = args.consecutive
+    if n <= 1 or state == UNKNOWN:
+        return state, msg
+    os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(args.state_dir, hashlib.sha1(key.encode()).hexdigest()[:20] + ".json")
+    now = time.time()
+    count = 0
+    try:
+        with open(path, encoding="utf-8") as f:
+            prev = json.load(f)
+        if now - float(prev.get("time", 0)) <= args.max_gap:
+            count = int(prev.get("count", 0))
+    except (OSError, ValueError):
+        pass
+    count = count + 1 if state != OK else 0
+    fd, tmp = tempfile.mkstemp(dir=args.state_dir, prefix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"time": now, "count": count, "key": key}, f)
+    os.replace(tmp, path)
+    if state != OK and count < n:
+        return OK, msg + m["pending"].format(k=count, n=n, state=STATE_TEXT[state])
+    return state, msg
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="check_pve",
+        description="Proxmox VE check plugin for LibreNMS / Nagios (" + __version__ + ")")
+    p.add_argument("-m", "--mode", required=True, choices=MODES)
+    p.add_argument("-H", dest="host", help="PVE host (LibreNMS adds this)")
+    p.add_argument("-e", "--api-endpoint", dest="endpoint",
+                   help="API host or URL when it is not the -H address")
+    p.add_argument("--api-port", "-P", dest="port", type=int, default=None, help="API port (8006)")
+    p.add_argument("-n", "--node", help="node name (found from the API when left out)")
+    p.add_argument("--name", help="storage name (storage) or ZFS pool name (zfs-health)")
+    p.add_argument("-w", "--warning", type=float)
+    p.add_argument("-c", "--critical", type=float)
+    p.add_argument("--consecutive", type=int, default=1, metavar="N",
+                   help="report WARNING/CRITICAL only after N checks in a row (default 1)")
+    p.add_argument("--max-gap", type=int, default=900, metavar="SEC",
+                   help="reset the count when the previous check is older than this (900)")
+    p.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+    p.add_argument("--ignore-service", dest="ignore_services", action="append", metavar="NAME")
+    p.add_argument("--ignore-disk", dest="ignore_disks", action="append", metavar="DEV",
+                   help="device name without /dev/, for example sdc")
+    p.add_argument("--unknown-health-state", dest="unknown_state", default="warning",
+                   choices=("ok", "warning", "critical"),
+                   help="state for disks whose SMART health is UNKNOWN (warning)")
+    p.add_argument("--failed-health-state", dest="failed_state", default="warning",
+                   choices=("warning", "critical"),
+                   help="state for disks that failed the SMART health test (warning)")
+    p.add_argument("-f", "--config", help="credentials file")
+    p.add_argument("-u", "--username", dest="user", help=argparse.SUPPRESS)
+    p.add_argument("-p", "--password", dest="password", help=argparse.SUPPRESS)
+    p.add_argument("-k", "--insecure", action="store_true", help="do not verify the TLS certificate")
+    p.add_argument("-t", "--timeout", type=int, default=15)
+    p.add_argument("--lang", choices=("zh-tw", "en"), default="zh-tw")
+    p.add_argument("-V", "--version", action="version", version="check_pve " + __version__)
+    args = p.parse_args(argv)
+    sm = {"ok": OK, "warning": WARNING, "critical": CRITICAL}
+    args.unknown_state, args.failed_state = sm[args.unknown_state], sm[args.failed_state]
+    if args.consecutive < 1:
+        p.error("--consecutive must be 1 or more")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    m = MSG[args.lang]
+    try:
+        host, port = args.host, args.port
+        if args.endpoint:
+            u = urllib.parse.urlsplit(args.endpoint if "//" in args.endpoint else "//" + args.endpoint)
+            host = u.hostname or host
+            port = port or u.port
+        if not host:
+            raise Unknown("no PVE host: LibreNMS passes -H; outside LibreNMS give -H or -e")
+        conf = load_config(args.config, host)
+        user = args.user or conf.get("user")
+        password = args.password or conf.get("password")
+        token = conf.get("token")
+        if args.user or args.password:
+            token = None                               # explicit old-style login wins
+        port = port or int(conf.get("port", 8006))
+        insecure = args.insecure or truthy(conf.get("insecure", "no"))
+        api = PVE(host, port, user, password, token, insecure, args.timeout)
+        if args.mode != "cluster" and args.mode != "ceph-health":
+            args.node = args.node or find_node(api, host)
+
+        if args.mode == "io_wait":
+            state, msg, pd = check_percent(api, args, m, "wait")
+        elif args.mode == "cpu":
+            state, msg, pd = check_percent(api, args, m, "cpu")
+        elif args.mode == "memory":
+            state, msg, pd = check_percent(api, args, m, "memory")
+        elif args.mode == "storage":
+            state, msg, pd = check_storage(api, args, m)
+        elif args.mode == "disk-health":
+            state, msg, pd = check_disks(api, args, m)
+        elif args.mode == "services":
+            state, msg, pd = check_services(api, args, m)
+        elif args.mode == "cluster":
+            state, msg, pd = check_cluster(api, args, m)
+        elif args.mode == "zfs-health":
+            state, msg, pd = check_zfs(api, args, m)
+        else:
+            state, msg, pd = check_ceph(api, args, m)
+
+        if args.node and args.mode not in ("cluster", "ceph-health"):
+            msg = m["node"].format(node=args.node) + msg
+        key = "|".join(str(x) for x in (host, port, args.node or "", args.mode, args.name or "",
+                                         args.warning, args.critical))
+        state, msg = apply_consecutive(args, state, msg, m, key)
+    except Unknown as e:
+        state, msg, pd = UNKNOWN, str(e), []
+    except Exception as e:                             # never leave LibreNMS with a traceback
+        state, msg, pd = UNKNOWN, f"{type(e).__name__}: {e}", []
+
+    line = f"{STATE_TEXT[state]} - {clean(msg)}"
+    if pd:
+        line += " | " + " ".join(pd)
+    print(line)
+    return state
+
+
+if __name__ == "__main__":
+    sys.exit(main())

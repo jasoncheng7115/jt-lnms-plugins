@@ -16,6 +16,7 @@
 | [check_graylog_if](check_graylog_if/) | v1.2 | LibreNMS 主機 | bash | Graylog 最近 5 分鐘的索引失敗 |
 | [check_graylog_journal](check_graylog_journal/) | v1.1 | LibreNMS 主機 | bash | Graylog Journal 使用率 |
 | [check_pmg_queue](check_pmg_queue/) | v1.0 | LibreNMS 主機 | Python 3 | Proxmox Mail Gateway 的 Postfix 佇列筆數 |
+| [check_pve](check_pve/) | v1.0 | LibreNMS 主機 | Python 3 | Proxmox VE 節點與叢集：IO wait、CPU、記憶體、儲存、磁碟健康、服務、仲裁、ZFS、Ceph；可設連續 N 次才告警 (取代 check_pve.py) |
 | [check_pve_cephosd](check_pve_cephosd/) | v1.1 | LibreNMS 主機 | Python 3 | Proxmox VE 節點上 down 的 Ceph OSD |
 | [check_udp_nmap](check_udp_nmap/) | v1.1 | LibreNMS 主機 | bash＋nmap | UDP 連接埠是否在聽 |
 | [check_diff_webhtml](check_diff_webhtml/) | v1.1 | LibreNMS 主機 | bash | 網頁內容是否被改動（已由 check_webdiff 取代） |

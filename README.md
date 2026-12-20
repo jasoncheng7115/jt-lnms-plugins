@@ -16,6 +16,7 @@ A collection of self-developed LibreNMS / Nagios-compatible monitoring plugins. 
 | [check_graylog_if](check_graylog_if/) | v1.2 | LibreNMS server | bash | Graylog indexing failures in the last 5 minutes |
 | [check_graylog_journal](check_graylog_journal/) | v1.1 | LibreNMS server | bash | Graylog Journal utilization |
 | [check_pmg_queue](check_pmg_queue/) | v1.0 | LibreNMS server | Python 3 | Postfix queue count on Proxmox Mail Gateway |
+| [check_pve](check_pve/) | v1.0 | LibreNMS server | Python 3 | Proxmox VE node and cluster: IO wait, CPU, memory, storage, disk health, services, quorum, ZFS, Ceph; alerts only after N consecutive checks (replaces check_pve.py) |
 | [check_pve_cephosd](check_pve_cephosd/) | v1.1 | LibreNMS server | Python 3 | Ceph OSDs that are down on a Proxmox VE node |
 | [check_udp_nmap](check_udp_nmap/) | v1.1 | LibreNMS server | bash + nmap | Whether a UDP port is listening |
 | [check_diff_webhtml](check_diff_webhtml/) | v1.1 | LibreNMS server | bash | Whether web page content has changed (superseded by check_webdiff) |
