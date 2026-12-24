@@ -1,6 +1,6 @@
 [English](README.md) | 繁體中文
 
-# check_nextcloud v2.0
+# check_nextcloud v2.1
 
 監測 Nextcloud 伺服器，一支外掛，每個服務用 `-C` 指定看哪一面：
 
@@ -21,7 +21,7 @@
 | 檢查 | 需要的認證 |
 |---|---|
 | `status` | 不用登入 |
-| `setup` | 一般帳號就可以（Nextcloud 30 以後），用 `-a`。不支援 serverinfo token，只給 token 時回 UNKNOWN |
+| `setup` | 有「概覽」委派權限的一般帳號，用 `-a`，見[下方說明](#setup-的帳號)。不支援 serverinfo token，只給 token 時回 UNKNOWN |
 | 其他 | serverinfo token，用 `--token-file`（也可以用管理員帳號，但不建議） |
 
 取代 BornToBeRoot 的 `check_nextcloud.py`：那支的 `apps` 檢查在 Nextcloud 28 以後會直接崩潰（serverinfo 沒指定就不回傳 app 清單），而且看不到維護模式、核心更新、剩餘空間、OPcache 與設定檢查。
@@ -33,7 +33,7 @@
 - Python 3，只用標準函式庫
 - Nextcloud 啟用 serverinfo app（預設就有）
 - 一組 serverinfo token
-- 要用 `setup` 時，一個專門給監控用的一般帳號，用 app 密碼登入
+- 要用 `setup` 時，一個專門給監控用的帳號，不用管理員
 
 ## 參數
 
@@ -79,6 +79,20 @@
 
 - `--container`：負載只顯示並註明是宿主機的，不列入判斷，只看記憶體
 - `--pve-host 192.0.2.20 --pve-ctid 101`：再從 PVE API 讀這個容器自己的 CPU 使用率來判斷。PVE 帳號要有 PVEAuditor 權限；讀不到時回 UNKNOWN
+
+## `setup` 的帳號
+
+`setup` 用一個專用帳號，不用管理員。把「概覽」這一頁的管理權限委派給它的群組就好（Nextcloud 30 以後）：
+
+```bash
+occ() { sudo -u www-data php occ "$@"; }
+occ group:add monitoring
+occ user:add monitor
+occ group:adduser monitoring monitor
+occ admin-delegation:add 'OCA\Settings\Settings\Admin\Overview' monitoring
+```
+
+這個帳號可以看「概覽」頁、執行設定檢查與程式碼完整性檢查；不能管理使用者，也不能開其他管理頁。用 app 密碼登入，要收回時用 `occ admin-delegation:remove`。
 
 ## 安裝
 
@@ -157,10 +171,11 @@ NEXTCLOUD WARNING - 0 個錯誤、1 個警告（已忽略 2 項）（快取 12 �
 ## 已知問題
 
 - 更新資訊來自 Nextcloud 自己的更新檢查，一次只有一個版本。Nextcloud 提供新的大版本時，這裡看不到同一大版本有沒有修補版
-- `setup` 開放給一般帳號，是依 Nextcloud 30 到 34 的原始碼確認的；以後的版本若改成要管理員，會回 UNKNOWN
+- `setup` 的委派權限在 Nextcloud 34.0.7 實測過；30 和 32 只看過原始碼
 
 ## 版本紀錄
 
+- **v2.1** (2026/12/24)：`setup` 改用可以委派權限的端點。v2.0 寫一般帳號就能用是錯的，會得到 HTTP 403
 - **v2.0** (2026/12/24)：
   - 所有檢查都不需要管理員帳號；新增 `--token-file`
   - `system` 新增 `--container`、`--pve-host`、`--pve-ctid`

@@ -24,13 +24,14 @@ One plugin, one aspect per service (-C):
 
 No check needs an admin account:
     status                  no login
-    setup                   any ordinary account (Nextcloud 30 or later)
+    setup                   an account whose group was delegated the overview
+                            settings (Nextcloud 30 or later, see the README)
     everything else         a serverinfo token (--token-file)
 
 Replaces check_nextcloud.py (BornToBeRoot), whose "apps" check crashes on
 Nextcloud 28+ because serverinfo skips the app list unless asked for it.
 
-Version: 2.0
+Version: 2.1
 Author: Jason Cheng (Jason Tools) <jason@jason.tools>
 https://github.com/jasoncheng7115/jt-lnms-plugins
 License: AGPL-3.0-or-later
@@ -72,11 +73,12 @@ TRANSLATIONS = {
  'serverinfo token 錯誤，或伺服器上沒有設定': 'wrong serverinfo token, or none is set on the server',
  '帳號或密碼錯誤，或帳號不是管理員（建議改用 --token-file）':
      'wrong user/password, or the user is not an admin (--token-file is recommended)',
- '帳號或密碼錯誤，或帳號沒有權限': 'wrong user/password, or the user lacks permission',
+ '帳號或密碼錯誤': 'wrong user/password',
+ '帳號沒有「概覽」的委派權限，見 README': 'the account was not delegated the overview settings, see the README',
  '登入失敗次數太多，Nextcloud 暫時拒絕這台主機': 'too many failed logins, Nextcloud is refusing this host for now',
  '缺少認證：用 --token-file，或 -a 認證檔': 'credentials missing: use --token-file, or an auth file with -a',
- 'setup 不支援 serverinfo token，請用 -a 指定一般帳號（不用管理員）':
-     'setup does not support the serverinfo token; give an ordinary account with -a (no admin needed)',
+ 'setup 不支援 serverinfo token，請用 -a 指定有「概覽」委派權限的帳號（不用管理員）':
+     'setup does not support the serverinfo token; give an account delegated the overview settings with -a (no admin needed)',
  '讀不到認證檔': 'cannot read credentials file',
  '認證檔不能讓其他使用者讀取（chmod 640 或 600）': 'credentials file must not be readable by other users (chmod 640 or 600)',
  '認證檔是空的': 'credentials file is empty',
@@ -260,7 +262,7 @@ class Nextcloud(object):
     def get(self, path, auth=True, token_ok=False):
         req = urllib.request.Request(self.base + path, headers={
             'Accept': 'application/json', 'OCS-APIRequest': 'true',
-            'User-Agent': 'check_nextcloud/2.0'})
+            'User-Agent': 'check_nextcloud/2.1'})
         use_token = bool(token_ok and self.token)
         if auth:
             if use_token:
@@ -278,7 +280,7 @@ class Nextcloud(object):
                 raise CheckError(UNKNOWN, 'HTTP %d - %s' % (e.code, tr(
                     'serverinfo token 錯誤，或伺服器上沒有設定' if use_token else
                     '帳號或密碼錯誤，或帳號不是管理員（建議改用 --token-file）' if token_ok else
-                    '帳號或密碼錯誤，或帳號沒有權限')))
+                    '帳號或密碼錯誤' if e.code == 401 else '帳號沒有「概覽」的委派權限，見 README')))
             if e.code == 429:
                 raise CheckError(UNKNOWN, 'HTTP 429 - %s' % tr('登入失敗次數太多，Nextcloud 暫時拒絕這台主機'))
             if e.code == 503:
@@ -652,14 +654,14 @@ def check_setup(nc, a):
     """The checks behind Administration settings > Overview.
 
     Running them takes Nextcloud tens of seconds, hence the longer cache. The
-    endpoint is open to every account since Nextcloud 30, but not to the
-    serverinfo token.
+    endpoint accepts admins and groups delegated the overview settings, not
+    the serverinfo token. (/settings/setupcheck wants a group admin instead.)
     """
     if nc.token and not (a.auth_file or a.password or os.environ.get('NEXTCLOUD_PASSWORD')):
-        raise CheckError(UNKNOWN, tr('setup 不支援 serverinfo token，請用 -a 指定一般帳號（不用管理員）'))
+        raise CheckError(UNKNOWN, tr('setup 不支援 serverinfo token，請用 -a 指定有「概覽」委派權限的帳號（不用管理員）'))
 
     def fetch():
-        data = nc.get('/settings/setupcheck')
+        data = nc.get('/settings/ajax/checksetup')
         if not isinstance(data, dict) or 'ocs' in data:
             raise CheckError(UNKNOWN, tr('設定檢查回應異常'))
         return data

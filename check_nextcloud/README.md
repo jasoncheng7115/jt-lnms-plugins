@@ -1,6 +1,6 @@
 English | [繁體中文](README_zh-TW.md)
 
-# check_nextcloud v2.0
+# check_nextcloud v2.1
 
 Monitors a Nextcloud server. One plugin; each service picks one aspect with `-C`:
 
@@ -21,7 +21,7 @@ Monitors a Nextcloud server. One plugin; each service picks one aspect with `-C`
 | Check | Credentials |
 |---|---|
 | `status` | none |
-| `setup` | any ordinary account (Nextcloud 30 or later), with `-a`. The serverinfo token does not work here: UNKNOWN when only a token is given |
+| `setup` | an ordinary account delegated the overview settings, with `-a`, see [below](#the-account-for-setup). The serverinfo token does not work here: UNKNOWN when only a token is given |
 | the others | a serverinfo token, with `--token-file` (an admin account also works, but is not recommended) |
 
 Replaces BornToBeRoot's `check_nextcloud.py`, whose `apps` check crashes on Nextcloud 28+ (serverinfo omits the app list unless asked for it) and which cannot see maintenance mode, core updates, free space, OPcache or the setup checks.
@@ -33,7 +33,7 @@ Installed on the LibreNMS server as `/usr/lib/nagios/plugins/check_nextcloud`.
 - Python 3, standard library only
 - The Nextcloud serverinfo app (enabled by default)
 - A serverinfo token
-- For `setup`, an ordinary account dedicated to monitoring, used with an app password
+- For `setup`, an account dedicated to monitoring, not an admin
 
 ## Parameters
 
@@ -79,6 +79,20 @@ The load average seen inside a container is usually the **host's**; on PVE that 
 
 - `--container`: the load is shown and labelled as the host's but not evaluated; only memory is
 - `--pve-host 192.0.2.20 --pve-ctid 101`: also evaluate the container's own CPU usage, read from the PVE API. The PVE user needs PVEAuditor; UNKNOWN when it cannot be read
+
+## The account for `setup`
+
+`setup` uses a dedicated account, not an admin. Delegate the administration of the overview page to its group (Nextcloud 30 or later):
+
+```bash
+occ() { sudo -u www-data php occ "$@"; }
+occ group:add monitoring
+occ user:add monitor
+occ group:adduser monitoring monitor
+occ admin-delegation:add 'OCA\Settings\Settings\Admin\Overview' monitoring
+```
+
+The account can open the overview page and run the setup and code integrity checks; it cannot manage users or open other administration pages. Use an app password. `occ admin-delegation:remove` takes the permission back.
 
 ## Install
 
@@ -149,10 +163,11 @@ An unreachable host and HTTP errors are CRITICAL; wrong or missing credentials a
 ## Known issues
 
 - Update information comes from Nextcloud's own update check, which offers one version at a time. While it offers a new major version, a patch release within the current one is not visible here
-- That `setup` is open to ordinary accounts was confirmed in the source of Nextcloud 30 to 34; if a later version requires an admin, the check returns UNKNOWN
+- The delegated account for `setup` was tested on Nextcloud 34.0.7; for 30 and 32 only the source was checked
 
 ## Changelog
 
+- **v2.1** (2026/12/24): `setup` uses the endpoint that accepts delegated accounts. v2.0 claimed any ordinary account would do, which is wrong: it gets HTTP 403
 - **v2.0** (2026/12/24):
   - no check needs an admin account; new `--token-file`
   - `system`: new `--container`, `--pve-host`, `--pve-ctid`
