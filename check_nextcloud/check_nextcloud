@@ -8,25 +8,29 @@ Language: -l zh-tw|en (default zh-tw).
 One plugin, one aspect per service (-C):
     status    status.php: installed, maintenance mode, pending DB upgrade
               (no login needed)
-    updates   Nextcloud core and app updates
+    updates   Nextcloud core and app updates; a new major version is only
+              mentioned unless --major warning
     storage   free space of the data directory, users, files
-    shares    share counts, public links without a password
+    shares    share counts, public links without a password (-w / -c)
     users     active users (5 min / 1 h / 24 h / 7 days)
-    php       OPcache (enabled, full, hit rate, wasted memory, interned
-              strings) and APCu memory
-    system    load per CPU and memory of the Nextcloud host
+    php       OPcache (enabled, memory and keys running out, forced restarts,
+              hit rate, interned strings) and APCu memory
+    system    load per CPU and memory. In an LXC container the load average
+              is the host's: use --container, or --pve-host / --pve-ctid to
+              check the container's own CPU usage through the PVE API
     database  database type, version and size
     setup     the admin overview's setup checks (cron last run, missing
-              indices, security warnings, log errors ...); cached
+              indices, security warnings, log errors ...)
 
-Everything except status reads the serverinfo API
-(/ocs/v2.php/apps/serverinfo/api/v1/info) and needs an admin account, or a
-serverinfo token (--nc-token). setup needs an admin account.
+No check needs an admin account:
+    status                  no login
+    setup                   any ordinary account (Nextcloud 30 or later)
+    everything else         a serverinfo token (--token-file)
 
 Replaces check_nextcloud.py (BornToBeRoot), whose "apps" check crashes on
 Nextcloud 28+ because serverinfo skips the app list unless asked for it.
 
-Version: 1.0
+Version: 2.0
 Author: Jason Cheng (Jason Tools) <jason@jason.tools>
 https://github.com/jasoncheng7115/jt-lnms-plugins
 License: AGPL-3.0-or-later
@@ -34,27 +38,25 @@ License: AGPL-3.0-or-later
 LibreNMS invokes this as:
     <nagios_plugins>/check_nextcloud -H <service_ip|hostname> <service_param>
 
-Usage:
-    check_nextcloud -H cloud.example.com -C status|updates|storage|shares|
-                    users|php|system|database|setup
-                    [-P 443] [--http] [-k] [-u USER] [-a AUTH_FILE]
-                    [--password PASS] [--nc-token TOKEN] [-t 30] [-l zh-tw|en]
+Usage: check_nextcloud -H cloud.example.com -C CHECK [options]; see --help
+and the README.
 
-Credentials, in order of precedence: --password, --auth-file (one line
-"user:password", readable only by the LibreNMS user), environment variable
-NEXTCLOUD_PASSWORD. Prefer --auth-file: service parameters are shown in the
-LibreNMS web UI and in the process list.
+Secrets belong in files (--token-file, --auth-file): service parameters are
+shown in the LibreNMS web UI and in the process list.
 
 Exit: 0 OK / 1 WARNING / 2 CRITICAL / 3 UNKNOWN
 """
 
 import argparse
 import base64
+import configparser
 import json
 import os
 import socket
 import ssl
+import stat
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -67,11 +69,33 @@ LANG = 'zh-tw'
 TRANSLATIONS = {
  '無法連線': 'cannot connect',
  '回傳非 JSON': 'returned non-JSON data',
- '帳號或密碼錯誤，或帳號不是管理員': 'wrong user/password, or the user is not an admin',
- '缺少帳號密碼（-u 搭配 -a / --password / NEXTCLOUD_PASSWORD）':
-     'credentials missing (-u with -a / --password / NEXTCLOUD_PASSWORD)',
- '讀不到認證檔': 'cannot read auth file',
+ 'serverinfo token 錯誤，或伺服器上沒有設定': 'wrong serverinfo token, or none is set on the server',
+ '帳號或密碼錯誤，或帳號不是管理員（建議改用 --token-file）':
+     'wrong user/password, or the user is not an admin (--token-file is recommended)',
+ '帳號或密碼錯誤，或帳號沒有權限': 'wrong user/password, or the user lacks permission',
+ '登入失敗次數太多，Nextcloud 暫時拒絕這台主機': 'too many failed logins, Nextcloud is refusing this host for now',
+ '缺少認證：用 --token-file，或 -a 認證檔': 'credentials missing: use --token-file, or an auth file with -a',
+ 'setup 不支援 serverinfo token，請用 -a 指定一般帳號（不用管理員）':
+     'setup does not support the serverinfo token; give an ordinary account with -a (no admin needed)',
+ '讀不到認證檔': 'cannot read credentials file',
+ '認證檔不能讓其他使用者讀取（chmod 640 或 600）': 'credentials file must not be readable by other users (chmod 640 or 600)',
+ '認證檔是空的': 'credentials file is empty',
+ '拒絕重新導向到': 'refusing redirect to',
+ '有新的大版本 %s': 'new major version %s',
+ 'OPcache 記憶體剩 %.1f%% < %g%%': 'OPcache memory %.1f%% free < %g%%',
+ 'OPcache 索引鍵使用 %.0f%% > %g%%': 'OPcache keys %.0f%% used > %g%%',
+ 'OPcache 在 %.1f 小時前因記憶體或索引鍵不足而重新啟動（累計 %d 次）':
+     'OPcache restarted %.1f h ago for lack of memory or keys (%d so far)',
+ '宿主機負載 %.2f / %.2f / %.2f（容器內讀到的是宿主機的值，不列入判斷）':
+     'host load %.2f / %.2f / %.2f (a container sees the load of its host; not evaluated)',
+ '容器 CPU %.1f%%（%g 核）': 'container CPU %.1f%% (%g cores)',
+ '容器 CPU %.1f%% >= %g%%': 'container CPU %.1f%% >= %g%%',
+ '容器沒有在執行': 'container is not running',
+ 'PVE API 讀不到容器 CPU': 'cannot read the container CPU from the PVE API',
+ '找不到容器': 'container not found',
+ '--pve-host 和 --pve-ctid 要一起使用': '--pve-host and --pve-ctid must be used together',
  'serverinfo API 回應異常': 'unexpected serverinfo API response',
+ '設定檢查回應異常': 'unexpected setup check response',
  '未安裝完成': 'not installed',
  '維護模式中': 'in maintenance mode',
  '需要資料庫升級': 'database upgrade pending',
@@ -114,6 +138,7 @@ def tr(text):
 GB = 1024 ** 3
 SERVERINFO = '/ocs/v2.php/apps/serverinfo/api/v1/info?format=json&skipApps=false&skipUpdate=false'
 CACHE_DIR = '/var/tmp/check_nextcloud'
+PVE_CONFIGS = ('/etc/librenms-checks/pve.ini', '/etc/librenms/pve.ini')
 
 
 class CheckError(Exception):
@@ -137,6 +162,67 @@ def thr(value):
     return '' if value is None else '%g' % value
 
 
+def read_secret(path, whole=False):
+    """First line (or all) of a credentials file that other users cannot read."""
+    try:
+        with open(path) as f:
+            if stat.S_IMODE(os.fstat(f.fileno()).st_mode) & stat.S_IRWXO:
+                raise CheckError(UNKNOWN, '%s: %s' % (path, tr('認證檔不能讓其他使用者讀取（chmod 640 或 600）')))
+            line = (f.read() if whole else f.readline()).strip()
+    except OSError as e:
+        raise CheckError(UNKNOWN, '%s %s (%s)' % (tr('讀不到認證檔'), path, e.strerror))
+    if not line:
+        raise CheckError(UNKNOWN, '%s: %s' % (path, tr('認證檔是空的')))
+    return line
+
+
+def cache_dir_ok():
+    """/var/tmp is world-writable: use the directory only if it is ours."""
+    try:
+        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+        st = os.lstat(CACHE_DIR)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o022
+
+
+def cached(name, minutes, fetch):
+    """Return (data, age in minutes or None when fresh). Errors are not cached."""
+    path = os.path.join(CACHE_DIR, urllib.parse.quote(name, safe='') + '.json')
+    usable = minutes > 0 and cache_dir_ok()
+    if usable:
+        try:
+            age = time.time() - os.stat(path).st_mtime
+            if 0 <= age < minutes * 60:
+                with open(path) as f:
+                    return json.load(f), int(age / 60)
+        except (OSError, ValueError):
+            pass
+    data = fetch()
+    if usable:
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(dir=CACHE_DIR)  # created with mode 600
+            with os.fdopen(fd, 'w') as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        except OSError:  # caching is an optimisation only
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+    return data, None
+
+
+class SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib repeats the credentials headers on a redirect: stay on the host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if new.hostname != old.hostname or (old.scheme == 'https' and new.scheme != 'https'):
+            raise CheckError(UNKNOWN, '%s %s://%s' % (tr('拒絕重新導向到'), new.scheme, new.hostname))
+        return urllib.request.HTTPRedirectHandler.redirect_request(
+            self, req, fp, code, msg, headers, newurl)
+
+
 class Nextcloud(object):
     def __init__(self, args):
         scheme = 'http' if args.http else 'https'
@@ -151,9 +237,9 @@ class Nextcloud(object):
         # Monitoring must reach the server directly, never through a proxy
         # configured in the poller's environment.
         self.opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=self.ctx))
-        self.user, self.password = args.user, None
-        self.token = args.nc_token
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=self.ctx),
+            SameHostRedirect())
+        self.token = read_secret(args.token_file) if args.token_file else args.nc_token
         self.args = args
 
     def credentials(self):
@@ -161,26 +247,23 @@ class Nextcloud(object):
         if a.password:
             return a.user, a.password
         if a.auth_file:
-            try:
-                with open(a.auth_file) as f:
-                    line = f.readline().strip()
-            except OSError as e:
-                raise CheckError(UNKNOWN, '%s %s (%s)' % (tr('讀不到認證檔'), a.auth_file, e.strerror))
+            line = read_secret(a.auth_file)
             user, sep, password = line.partition(':')
             if sep and user and password:
                 return user, password
-            if line and a.user:
+            if a.user:
                 return a.user, line
         if os.environ.get('NEXTCLOUD_PASSWORD') and a.user:
             return a.user, os.environ['NEXTCLOUD_PASSWORD']
-        raise CheckError(UNKNOWN, tr('缺少帳號密碼（-u 搭配 -a / --password / NEXTCLOUD_PASSWORD）'))
+        raise CheckError(UNKNOWN, tr('缺少認證：用 --token-file，或 -a 認證檔'))
 
     def get(self, path, auth=True, token_ok=False):
         req = urllib.request.Request(self.base + path, headers={
             'Accept': 'application/json', 'OCS-APIRequest': 'true',
-            'User-Agent': 'check_nextcloud/1.0'})
+            'User-Agent': 'check_nextcloud/2.0'})
+        use_token = bool(token_ok and self.token)
         if auth:
-            if token_ok and self.token:
+            if use_token:
                 req.add_header('NC-Token', self.token)
             else:
                 user, password = self.credentials()
@@ -191,7 +274,13 @@ class Nextcloud(object):
                 body = r.read().decode('utf-8', 'replace')
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
-                raise CheckError(CRITICAL, 'HTTP %d - %s' % (e.code, tr('帳號或密碼錯誤，或帳號不是管理員')))
+                # A credentials problem says nothing about Nextcloud's health.
+                raise CheckError(UNKNOWN, 'HTTP %d - %s' % (e.code, tr(
+                    'serverinfo token 錯誤，或伺服器上沒有設定' if use_token else
+                    '帳號或密碼錯誤，或帳號不是管理員（建議改用 --token-file）' if token_ok else
+                    '帳號或密碼錯誤，或帳號沒有權限')))
+            if e.code == 429:
+                raise CheckError(UNKNOWN, 'HTTP 429 - %s' % tr('登入失敗次數太多，Nextcloud 暫時拒絕這台主機'))
             if e.code == 503:
                 # status.php answers 503 in maintenance mode, with the usual JSON body
                 try:
@@ -207,20 +296,77 @@ class Nextcloud(object):
             raise CheckError(UNKNOWN, '%s %s' % (self.base + path.split('?')[0], tr('回傳非 JSON')))
 
     def serverinfo(self):
+        """All serverinfo checks share one answer: it is expensive to build."""
+        minutes = 2 if self.args.cache is None else self.args.cache
+        return cached(self.base + '.serverinfo', minutes, self.fetch_serverinfo)[0]
+
+    def fetch_serverinfo(self):
         d = self.get(SERVERINFO, token_ok=True)
         try:
             meta, data = d['ocs']['meta'], d['ocs']['data']
         except (KeyError, TypeError):
             raise CheckError(UNKNOWN, tr('serverinfo API 回應異常'))
+        if meta.get('statuscode') == 503:
+            raise CheckError(UNKNOWN, tr('維護模式中'))
         if meta.get('statuscode') not in (100, 200) or not isinstance(data, dict):
             raise CheckError(UNKNOWN, '%s: %s %s' % (tr('serverinfo API 回應異常'),
                                                      meta.get('statuscode'), meta.get('message')))
         return data
 
 
+class PVE(object):
+    """Just enough of the PVE API to read one container's CPU usage."""
+
+    def __init__(self, host, config, timeout):
+        self.timeout, self.headers = timeout, {'Accept': 'application/json'}
+        path = config or next((p for p in PVE_CONFIGS if os.path.exists(p)), PVE_CONFIGS[0])
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read_string(read_secret(path, whole=True))
+        except configparser.Error:
+            raise CheckError(UNKNOWN, '%s %s' % (tr('讀不到認證檔'), path))
+        conf = {}
+        for section in ('default', host):
+            if cp.has_section(section):
+                conf.update(cp.items(section))
+        self.base = 'https://%s:%s/api2/json/' % (host, conf.get('port', '8006'))
+        self.ctx = ssl.create_default_context()
+        if conf.get('insecure', '').lower() in ('1', 'yes', 'true', 'on'):
+            self.ctx.check_hostname = False
+            self.ctx.verify_mode = ssl.CERT_NONE
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=self.ctx),
+            SameHostRedirect())
+        if conf.get('token'):
+            self.headers['Authorization'] = 'PVEAPIToken=' + conf['token']
+        else:
+            ticket = self.call('access/ticket', {'username': conf.get('user', ''),
+                                                 'password': conf.get('password', '')})['ticket']
+            self.headers['Cookie'] = 'PVEAuthCookie=' + urllib.parse.quote(ticket)
+
+    def call(self, path, form=None):
+        body = urllib.parse.urlencode(form).encode() if form else None
+        req = urllib.request.Request(self.base + path, data=body, headers=self.headers)
+        with self.opener.open(req, timeout=self.timeout) as r:
+            return json.loads(r.read().decode('utf-8', 'replace'))['data']
+
+    def container(self, vmid):
+        for r in self.call('cluster/resources?type=vm'):
+            if int(r.get('vmid') or 0) == vmid:
+                return r
+        raise CheckError(UNKNOWN, '%s %d' % (tr('找不到容器'), vmid))
+
+
+def major(version):
+    head = str(version or '').split('.')[0]
+    return int(head) if head.isdigit() else None
+
+
 # Each check returns (code, summary, detail_lines, perfdata_list).
 # Perfdata labels are fixed and <= 19 alphanumerics: LibreNMS strips other
 # characters, truncates to 19 and locks the RRD's DS set on the first poll.
+# It writes values by position, so the default labels and their order must never
+# change; new ones go behind --extra-perf, for newly created services.
 
 def check_status(nc, a):
     s = nc.get('/status.php', auth=False)
@@ -244,9 +390,17 @@ def check_updates(nc, a):
     update = system.get('update') or {}
     code, parts, lines = OK, [], []
     core = bool(update.get('available')) and not a.ignore_core
-    if core:
+    new = update.get('available_version', '?')
+    have, offered = major(system.get('version')), major(new)
+    is_major = core and None not in (have, offered) and offered > have
+    if is_major:
+        core = a.major == 'warning'
+        code = WARNING if core else OK
+        note = tr('有新的大版本 %s') % new
+        (parts if core else lines).append(note)
+    elif core:
         code = WARNING
-        parts.append(tr('核心可更新到 %s') % update.get('available_version', '?'))
+        parts.append(tr('核心可更新到 %s') % new)
     n_apps = int(apps.get('num_updates_available') or 0)
     pending = apps.get('app_updates') or {}
     if isinstance(pending, list):  # an empty PHP array arrives as []
@@ -259,10 +413,13 @@ def check_updates(nc, a):
         parts.append(tr('%d 個 app 可更新') % n_apps)
         lines += ['%s -> %s' % (k, v) for k, v in sorted(pending.items())]
     if not parts:
-        parts.append(tr('核心與 app 都是最新版'))
+        # A major version that does not alert is still named in the summary.
+        parts.append(lines.pop(0) if is_major else tr('核心與 app 都是最新版'))
     lines.append(tr('已安裝 %d 個 app') % int(apps.get('num_installed') or 0))
     summary = 'Nextcloud %s - %s' % (system.get('version', '?'), '; '.join(parts))
     perf = ['app_updates=%d;1;;0' % n_apps, 'core_update=%d;1;;0;1' % (1 if core else 0)]
+    if a.extra_perf:
+        perf.append('core_major=%d;;;0;1' % (1 if is_major else 0))
     return code, summary, lines, perf
 
 
@@ -353,6 +510,10 @@ def check_php(nc, a):
     s_size = float(strings.get('buffer_size') or 0)
     s_free = float(strings.get('free_memory') or 0) / s_size * 100 if s_size else 100
 
+    max_keys = float(stats.get('max_cached_keys') or 0)
+    keys_pct = float(stats.get('num_cached_keys') or 0) / max_keys * 100 if max_keys else 0
+    forced = int(stats.get('oom_restarts') or 0) + int(stats.get('hash_restarts') or 0)
+
     if not oc or not oc.get('opcache_enabled'):
         code = raise_to(CRITICAL, tr('OPcache 未啟用'))
     else:
@@ -362,9 +523,21 @@ def check_php(nc, a):
         lookups = int(stats.get('hits') or 0) + int(stats.get('misses') or 0)
         if lookups >= 10000 and hit < a.hit_warn:
             code = raise_to(WARNING, tr('OPcache 命中率 %.1f%% < %g%%') % (hit, a.hit_warn))
-        if wasted_pct > a.wasted_warn:
+        free_pct = free_m / total * 100 if total else 100
+        if free_pct < a.opcache_free_warn:
+            code = raise_to(WARNING, tr('OPcache 記憶體剩 %.1f%% < %g%%') % (free_pct, a.opcache_free_warn))
+        if keys_pct > a.keys_warn:
+            code = raise_to(WARNING, tr('OPcache 索引鍵使用 %.0f%% > %g%%') % (keys_pct, a.keys_warn))
+        # The counters never go down while PHP runs: only a recent restart counts.
+        last = float(stats.get('last_restart_time') or 0)
+        hours = max(0.0, (time.time() - last) / 3600)
+        if forced and last and hours < a.restart_window:
+            code = raise_to(WARNING, tr('OPcache 在 %.1f 小時前因記憶體或索引鍵不足而重新啟動（累計 %d 次）') % (
+                hours, forced))
+        # Waste builds up until PHP restarts and is harmless while memory is free.
+        if a.wasted_warn is not None and wasted_pct > a.wasted_warn:
             code = raise_to(WARNING, tr('OPcache 浪費 %.1f%% > %g%%') % (wasted_pct, a.wasted_warn))
-        if s_size and s_free < 5:
+        if s_size and 100 - s_free > a.strings_warn:
             code = raise_to(WARNING, tr('interned strings 剩 %.1f%%') % s_free)
 
     apcu = php.get('apcu') or {}
@@ -374,7 +547,7 @@ def check_php(nc, a):
     if seg:
         apcu_free = float(sma.get('avail_mem') or 0) / seg * 100
         apcu_used = 100 - apcu_free
-        if apcu_free < 5:
+        if apcu_used > a.apcu_warn:
             code = raise_to(WARNING, tr('APCu 剩 %.1f%%') % apcu_free)
         h, m = int(cache.get('num_hits') or 0), int(cache.get('num_misses') or 0)
         apcu_hit = h * 100.0 / (h + m) if h + m else 0
@@ -390,10 +563,12 @@ def check_php(nc, a):
                                                   human_bytes(float(php.get('upload_max_filesize') or 0))))
     perf = ['opcache_hit=%.2f%%;%g;;0;100' % (hit, a.hit_warn),
             'opcache_used=%.1f%%;;;0;100' % used_pct,
-            'opcache_wasted=%.2f%%;%g;;0;100' % (wasted_pct, a.wasted_warn),
-            'strings_used=%.1f%%;95;;0;100' % (100 - s_free),
-            'apcu_used=%.1f%%;95;;0;100' % (apcu_used or 0),
+            'opcache_wasted=%.2f%%;%s;;0;100' % (wasted_pct, thr(a.wasted_warn)),
+            'strings_used=%.1f%%;%g;;0;100' % (100 - s_free, a.strings_warn),
+            'apcu_used=%.1f%%;%g;;0;100' % (apcu_used or 0, a.apcu_warn),
             'apcu_hit=%.2f%%;;;0;100' % (apcu_hit or 0)]
+    if a.extra_perf:
+        perf += ['opcache_keys=%.1f%%;%g;;0;100' % (keys_pct, a.keys_warn), 'opcache_restarts=%d;;;0' % forced]
     return code, summary, lines, perf
 
 
@@ -405,8 +580,25 @@ def check_system(nc, a):
     total, free = float(system.get('mem_total') or 0) * 1024, float(system.get('mem_free') or 0) * 1024
     mem_pct = (total - free) / total * 100 if total else 0
     per_cpu = load[1] / cpus
-    code, notes = OK, []
-    if a.critical is not None and per_cpu >= a.critical:
+    code, notes, lines = OK, [], []
+    container = a.container or a.pve_ctid is not None
+    cpu = None
+    if a.pve_ctid is not None:
+        try:
+            ct = PVE(a.pve_host, a.pve_config, a.timeout).container(a.pve_ctid)
+            if ct.get('status') != 'running':
+                raise CheckError(UNKNOWN, tr('容器沒有在執行'))
+            cpu = float(ct.get('cpu') or 0) * 100
+        except (CheckError, urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as e:
+            code = UNKNOWN
+            notes.append('%s (%s)' % (tr('PVE API 讀不到容器 CPU'), getattr(e, 'reason', None) or e))
+        else:
+            if cpu >= a.cpu_warn:
+                code = CRITICAL if cpu >= a.cpu_crit else WARNING
+                notes.append(tr('容器 CPU %.1f%% >= %g%%') % (cpu, a.cpu_crit if code == CRITICAL else a.cpu_warn))
+    if container:
+        pass  # /proc/loadavg in an LXC container is the host's
+    elif a.critical is not None and per_cpu >= a.critical:
         code = CRITICAL
         notes.append(tr('每顆 CPU 負載 %.2f >= %g') % (per_cpu, a.critical))
     elif a.warning is not None and per_cpu >= a.warning:
@@ -417,16 +609,26 @@ def check_system(nc, a):
             code = CRITICAL
             notes.append(tr('記憶體使用 %.0f%% >= %g%%') % (mem_pct, a.mem_crit))
         elif mem_pct >= a.mem_warn:
-            code = max(code, WARNING)
+            code = WARNING if code == UNKNOWN else max(code, WARNING)
             notes.append(tr('記憶體使用 %.0f%% >= %g%%') % (mem_pct, a.mem_warn))
-    head = tr('負載 %.2f / %.2f / %.2f（%d CPU）') % (load[0], load[1], load[2], cpus)
+    if container:
+        head = tr('宿主機負載 %.2f / %.2f / %.2f（容器內讀到的是宿主機的值，不列入判斷）') % tuple(load[:3])
+        if cpu is not None:
+            lines.append(head)
+            head = tr('容器 CPU %.1f%%（%g 核）') % (cpu, float(ct.get('maxcpu') or cpus))
+    else:
+        head = tr('負載 %.2f / %.2f / %.2f（%d CPU）') % (load[0], load[1], load[2], cpus)
     summary = '; '.join(notes) if notes else head
-    lines = [] if not notes else [head]
+    if notes:
+        lines.insert(0, head)
     if total:
         lines.append(tr('記憶體 %s / %s（%.0f%%）') % (human_bytes(total - free), human_bytes(total), mem_pct))
     perf = ['load1=%.2f;;;0' % load[0], 'load5=%.2f;;;0' % load[1], 'load15=%.2f;;;0' % load[2],
-            'load_per_cpu=%.2f;%s;%s;0' % (per_cpu, thr(a.warning), thr(a.critical)),
+            'load_per_cpu=%.2f;%s;%s;0' % (per_cpu, '' if container else thr(a.warning),
+                                           '' if container else thr(a.critical)),
             'mem_used=%.1f%%;%g;%g;0;100' % (mem_pct, a.mem_warn, a.mem_crit)]
+    if a.extra_perf and a.pve_ctid is not None:
+        perf.append('ct_cpu=%s;%g;%g;0;100' % ('U' if cpu is None else '%.1f%%' % cpu, a.cpu_warn, a.cpu_crit))
     return code, summary, lines, perf
 
 
@@ -449,34 +651,19 @@ def check_database(nc, a):
 def check_setup(nc, a):
     """The checks behind Administration settings > Overview.
 
-    Running them takes Nextcloud tens of seconds, so the result is cached for
-    --cache minutes; a poll inside that window costs nothing.
+    Running them takes Nextcloud tens of seconds, hence the longer cache. The
+    endpoint is open to every account since Nextcloud 30, but not to the
+    serverinfo token.
     """
-    key = '%s.setup.json' % urllib.parse.quote(nc.base, safe='')
-    path = os.path.join(CACHE_DIR, key)
-    data, age = None, None
-    try:
-        st = os.stat(path)
-        if time.time() - st.st_mtime < a.cache * 60:
-            with open(path) as f:
-                data = json.load(f)
-            age = int((time.time() - st.st_mtime) / 60)
-    except (OSError, ValueError):
-        data = None
-    if data is None:
-        nc.timeout = max(nc.timeout, 90)
+    if nc.token and not (a.auth_file or a.password or os.environ.get('NEXTCLOUD_PASSWORD')):
+        raise CheckError(UNKNOWN, tr('setup 不支援 serverinfo token，請用 -a 指定一般帳號（不用管理員）'))
+
+    def fetch():
         data = nc.get('/settings/setupcheck')
-        if not isinstance(data, dict):
-            raise CheckError(UNKNOWN, tr('serverinfo API 回應異常'))
-        try:
-            os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-            tmp = path + '.tmp'
-            with open(tmp, 'w') as f:
-                json.dump(data, f)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
-        except OSError:
-            pass  # caching is an optimisation only
+        if not isinstance(data, dict) or 'ocs' in data:
+            raise CheckError(UNKNOWN, tr('設定檢查回應異常'))
+        return data
+    data, age = cached(nc.base + '.setup', 60 if a.cache is None else a.cache, fetch)
 
     ignore = [x.strip().lower() for x in (a.ignore or '').split(',') if x.strip()]
     errors, warnings, ignored, lines = 0, 0, 0, []
@@ -537,17 +724,31 @@ def main():
     p.add_argument('-u', '--user')
     p.add_argument('-a', '--auth-file')
     p.add_argument('--password')
+    p.add_argument('--token-file')
     p.add_argument('--nc-token')
-    p.add_argument('-t', '--timeout', type=float, default=30.0)
+    p.add_argument('-t', '--timeout', type=float, help='seconds (default 30, setup 90)')
     p.add_argument('-w', '--warning', type=float)
     p.add_argument('-c', '--critical', type=float)
     p.add_argument('--mem-warn', type=float, default=90)
     p.add_argument('--mem-crit', type=float, default=95)
     p.add_argument('--hit-warn', type=float, default=95)
-    p.add_argument('--wasted-warn', type=float, default=10)
+    p.add_argument('--wasted-warn', type=float)
+    p.add_argument('--opcache-free-warn', type=float, default=5)
+    p.add_argument('--keys-warn', type=float, default=95)
+    p.add_argument('--strings-warn', type=float, default=95)
+    p.add_argument('--apcu-warn', type=float, default=95)
+    p.add_argument('--restart-window', type=float, default=24, help='hours')
+    p.add_argument('--container', action='store_true')
+    p.add_argument('--pve-host')
+    p.add_argument('--pve-ctid', type=int)
+    p.add_argument('--pve-config')
+    p.add_argument('--cpu-warn', type=float, default=90)
+    p.add_argument('--cpu-crit', type=float, default=98)
+    p.add_argument('--major', choices=['ok', 'warning'], default='ok')
+    p.add_argument('--extra-perf', action='store_true')
     p.add_argument('--ignore')
     p.add_argument('--ignore-core', action='store_true')
-    p.add_argument('--cache', type=int, default=60)
+    p.add_argument('--cache', type=float, help='minutes (default 2, setup 60); 0 = off')
     p.add_argument('-l', '--language', choices=['zh-tw', 'en'], default='zh-tw')
     p.add_argument('-h', '--help', action='help')
     a = p.parse_args()
@@ -558,8 +759,13 @@ def main():
         a.warning = w if a.warning is None else a.warning
         a.critical = c if a.critical is None else a.critical
 
-    nc = Nextcloud(a)
+    if a.timeout is None:
+        a.timeout = 90.0 if a.check == 'setup' else 30.0
+
     try:
+        if bool(a.pve_host) != (a.pve_ctid is not None):
+            raise CheckError(UNKNOWN, tr('--pve-host 和 --pve-ctid 要一起使用'))
+        nc = Nextcloud(a)
         code, summary, lines, perf = CHECKS[a.check](nc, a)
     except CheckError as e:
         print('NEXTCLOUD %s - %s' % (STATE[e.code], str(e).replace('|', '/')))
