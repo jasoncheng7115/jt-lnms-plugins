@@ -13,6 +13,7 @@ A collection of self-developed LibreNMS / Nagios-compatible monitoring plugins. 
 | [check_file_count](check_file_count/) | v1.0 | Monitored host (NCPA) | Windows CMD | CRITICAL if the folder contains any files (a pending queue that should be empty) |
 | [check_ucs_rep](check_ucs_rep/) | v1.1 | Monitored host (NCPA) | UCS, Python 3 | UCS LDAP replication progress + Samba AD DRS replication failure count |
 | [check_docker](check_docker/) | v1.2 | Monitored host (NCPA) | Linux, Python 3 | Container state based on restart policy and health check |
+| [check_graylog_db](check_graylog_db/) | v1.0 | LibreNMS server | Python 3 | Search database behind Graylog (OpenSearch or Data Node, directly or through the Graylog API): cluster state, disk per node, write-blocked indices, shard limit, JVM heap, CPU, queues, certificates |
 | [check_graylog_if](check_graylog_if/) | v1.2 | LibreNMS server | bash | Graylog indexing failures in the last 5 minutes |
 | [check_graylog_journal](check_graylog_journal/) | v1.1 | LibreNMS server | bash | Graylog Journal utilization |
 | [check_pmg_queue](check_pmg_queue/) | v1.0 | LibreNMS server | Python 3 | Postfix queue count on Proxmox Mail Gateway |

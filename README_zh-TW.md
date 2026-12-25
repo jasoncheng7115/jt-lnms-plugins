@@ -13,6 +13,7 @@
 | [check_file_count](check_file_count/) | v1.0 | 受監測主機（NCPA） | Windows CMD | 資料夾內有檔案就 CRITICAL（待處理佇列應為空） |
 | [check_ucs_rep](check_ucs_rep/) | v1.1 | 受監測主機（NCPA） | UCS，Python 3 | UCS LDAP 複寫進度＋Samba AD DRS 複寫失敗次數 |
 | [check_docker](check_docker/) | v1.2 | 受監測主機（NCPA） | Linux，Python 3 | 依重新啟動政策與健康檢查判斷容器狀態 |
+| [check_graylog_db](check_graylog_db/) | v1.0 | LibreNMS 主機 | Python 3 | Graylog 背後的搜尋資料庫 (OpenSearch 或 Data Node，直接連線或透過 Graylog API)：叢集狀態、各節點磁碟、被禁止寫入的索引、分片上限、JVM 堆積、CPU、佇列、憑證 |
 | [check_graylog_if](check_graylog_if/) | v1.2 | LibreNMS 主機 | bash | Graylog 最近 5 分鐘的索引失敗 |
 | [check_graylog_journal](check_graylog_journal/) | v1.1 | LibreNMS 主機 | bash | Graylog Journal 使用率 |
 | [check_pmg_queue](check_pmg_queue/) | v1.0 | LibreNMS 主機 | Python 3 | Proxmox Mail Gateway 的 Postfix 佇列筆數 |

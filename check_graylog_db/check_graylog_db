@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""
+check_graylog_db - LibreNMS/Nagios check for the search database behind Graylog
+
+Works with a self-managed OpenSearch and with the Graylog Data Node:
+
+    --via opensearch   connect to OpenSearch / the Data Node on port 9200
+    --via graylog      go through the Graylog API (a Data Node cluster only,
+                       except for the health mode)
+
+Modes (-m):
+    health     cluster status, nodes, unassigned shards, pending tasks
+    disk       fullest node, compared with the cluster's own watermarks
+    memory     JVM heap of the busiest node
+    cpu        CPU of the busiest node
+    queue      write/search queues; rejected requests since the last check
+    writable   the indices Graylog writes to right now accept data
+    shards     shards per node, compared with cluster.max_shards_per_node
+    datanodes  Data Node state, version and certificate expiry (--via graylog)
+
+Credentials are read from a file only (-f), never from the command line, and
+are not sent over plain HTTP unless the file says allow_plaintext = yes.
+
+Version: 1.0
+Author: Jason Cheng (Jason Tools) <jason@jason.tools>
+https://github.com/jasoncheng7115/jt-lnms-plugins
+
+Exit: 0 OK / 1 WARNING / 2 CRITICAL / 3 UNKNOWN
+"""
+
+import argparse
+import base64
+import configparser
+import datetime
+import hashlib
+import json
+import os
+import ssl
+import stat
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = '1.0'
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+STATE = ('OK', 'WARNING', 'CRITICAL', 'UNKNOWN')
+CONFIG = '/etc/librenms-checks/graylog_db.ini'
+STATE_DIR = '/var/tmp/check_graylog_db'
+GB = 1024.0 ** 3
+LANG = 'en'
+
+# (warning, critical) when -w / -c are not given; disk uses the watermarks.
+DEFAULTS = {'memory': (85, 95), 'cpu': (90, 98), 'shards': (80, 90), 'queue': (100, 500), 'datanodes': (14, 3)}
+# Index blocks: 8 is the ordinary write block Graylog puts on rotated indices.
+BLOCKS = {'5': ('read-only', '唯讀'), '8': ('write blocked', '禁止寫入'),
+          '12': ('read-only, disk flood stage', '磁碟空間不足而唯讀'), '13': ('read-only', '唯讀')}
+
+
+def T(en, zh):
+    return zh if LANG == 'zh-tw' else en
+
+
+class Unknown(Exception):
+    pass
+
+
+class Down(Exception):
+    pass
+
+
+def clean(text):
+    return ' '.join(str(text).replace('|', '/').split())
+
+
+def num(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def yes(value):
+    return str(value).strip().lower() in ('1', 'yes', 'true', 'on')
+
+
+def names(items, limit=5):
+    items = sorted(items)
+    return ', '.join(items[:limit]) + (' ...' if len(items) > limit else '')
+
+
+def load_config(path, host):
+    """[default] merged with the section named after the host."""
+    p = path or CONFIG
+    if not os.path.exists(p):
+        if path:
+            raise Unknown(T('credentials file not found: %s', '找不到認證檔：%s') % p)
+        return {}
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(p, encoding='utf-8') as f:
+            if stat.S_IMODE(os.fstat(f.fileno()).st_mode) & stat.S_IRWXO:
+                raise Unknown(T('%s must not be readable by other users (chmod 600)',
+                                '%s 不能讓其他使用者讀取（chmod 600）') % p)
+            cp.read_file(f)
+    except OSError as e:
+        raise Unknown(T('cannot read %s: %s', '讀不到 %s：%s') % (p, e.strerror))
+    except configparser.Error:
+        raise Unknown(T('%s is not a valid ini file', '%s 不是正確的 ini 檔') % p)
+    conf = {}
+    for section in ('default', host):
+        if cp.has_section(section):
+            conf.update(cp.items(section))
+    return conf
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would repeat the credentials at the redirect's target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Unknown(T('unexpected redirect to %s', '被重新導向到 %s') % clean(newurl.split('?')[0]))
+
+
+class Client(object):
+    def __init__(self, args, conf):
+        self.graylog = args.via == 'graylog'
+        self.datanode = conf.get('datanode', 'any')
+        scheme = 'http' if args.http else conf.get('scheme', 'https')
+        if scheme not in ('http', 'https'):
+            raise Unknown(T('scheme must be http or https', 'scheme 只能是 http 或 https'))
+        port = args.port or conf.get('port') or (9000 if self.graylog else 9200)
+        host = args.host if ':' not in args.host else '[%s]' % args.host.strip('[]')
+        self.base = '%s://%s:%s' % (scheme, host, port)
+        self.timeout = args.timeout
+        self.headers = {'Accept': 'application/json', 'User-Agent': 'check_graylog_db/' + VERSION,
+                        'X-Requested-By': 'check_graylog_db'}
+        token, user, password = conf.get('token'), conf.get('user'), conf.get('password')
+        basic = None
+        if token and self.graylog:
+            basic = token + ':token'          # how Graylog takes API tokens
+        elif token:
+            self.headers['Authorization'] = 'Bearer ' + token
+        elif user and password:
+            basic = '%s:%s' % (user, password)
+        elif self.graylog:
+            raise Unknown(T('no credentials: set token, or user and password, in the credentials file',
+                            '沒有認證：請在認證檔設定 token，或 user 和 password'))
+        if basic:
+            self.headers['Authorization'] = 'Basic ' + base64.b64encode(basic.encode('utf-8')).decode('ascii')
+        if 'Authorization' in self.headers and scheme == 'http' and not yes(conf.get('allow_plaintext')):
+            raise Unknown(T('refusing to send credentials over plain HTTP (use HTTPS, or allow_plaintext = yes)',
+                            '拒絕用未加密的 HTTP 送出認證（改用 HTTPS，或設定 allow_plaintext = yes）'))
+        try:
+            ctx = ssl.create_default_context(cafile=conf.get('ca') or None)
+            if conf.get('cert'):
+                ctx.load_cert_chain(conf['cert'], conf.get('key') or None, password=lambda: '')
+        except (OSError, ssl.SSLError) as e:
+            raise Unknown(T('cannot load the certificate files: %s', '無法載入憑證檔：%s') % clean(e))
+        if not yes(conf.get('check_hostname', 'yes')):
+            ctx.check_hostname = False
+        if args.insecure or yes(conf.get('insecure')):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        # No proxy from the poller's environment: connect directly.
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                  urllib.request.HTTPSHandler(context=ctx), NoRedirect())
+
+    def call(self, path):
+        try:
+            with self.opener.open(urllib.request.Request(self.base + path, headers=self.headers),
+                                  timeout=self.timeout) as r:
+                return json.loads(r.read().decode('utf-8', 'replace'))
+        except urllib.error.HTTPError as e:
+            where = path.split('?')[0]
+            if e.code == 401:
+                raise Unknown(T('HTTP 401 - wrong or missing credentials', 'HTTP 401 - 認證錯誤或缺少認證'))
+            if e.code == 403:
+                raise Unknown(T('HTTP 403 - the account lacks permission for %s, see the README',
+                                'HTTP 403 - 帳號沒有 %s 的權限，見 README') % where)
+            raise Down('HTTP %d %s' % (e.code, where))
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ssl.SSLError):
+                raise Unknown(T('TLS error: %s (set ca, or insecure = yes)', 'TLS 錯誤：%s（設定 ca，或 insecure = yes）')
+                              % clean(getattr(e.reason, 'verify_message', '') or e.reason.reason or e.reason))
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.base, clean(e.reason)))
+        except OSError as e:
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.base, clean(e) or 'timeout'))
+        except ValueError:
+            raise Unknown(T('%s did not return JSON', '%s 回傳的不是 JSON') % path.split('?')[0])
+
+    def db(self, path):
+        """GET an OpenSearch path. Only _cluster and _cat: Graylog lets nothing else through."""
+        if self.graylog:
+            path = 'api/datanodes/%s/opensearch/%s' % (urllib.parse.quote(self.datanode, safe=''), path)
+        return self.call('/' + path)
+
+    def cat(self, what, columns):
+        rows = self.db('_cat/%s?format=json&bytes=b&h=%s' % (what, columns))
+        if not isinstance(rows, list):
+            raise Unknown(T('unexpected answer from _cat/%s', '_cat/%s 的回應格式不對') % what)
+        return rows
+
+    def settings(self):
+        """Effective cluster settings: transient over persistent over defaults."""
+        d = self.db('_cluster/settings?include_defaults=true&flat_settings=true')
+        out = {}
+        for level in ('defaults', 'persistent', 'transient'):
+            out.update(d.get(level) or {})
+        return out
+
+
+def grade(value, warn, crit):
+    return CRITICAL if value >= crit else WARNING if value >= warn else OK
+
+
+# ---- state kept between checks ----------------------------------------------
+
+class State(object):
+    def __init__(self, args):
+        key = '\0'.join((args.via, args.host, str(args.port), args.mode, args.node or '',
+                         str(args.warning), str(args.critical)))
+        self.path = os.path.join(STATE_DIR, hashlib.sha256(key.encode('utf-8')).hexdigest()[:32] + '.json')
+        try:
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            st = os.lstat(STATE_DIR)
+        except OSError as e:
+            raise Unknown('%s: %s' % (STATE_DIR, e.strerror))
+        # /var/tmp is world-writable: trust the directory only if it is ours.
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+            raise Unknown(T('%s must belong to the user running the check', '%s 的擁有者要是執行檢查的帳號') % STATE_DIR)
+
+    def load(self, max_age):
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) and 0 <= time.time() - d.get('time', 0) <= max_age else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def save(self, **data):
+        fd, tmp = tempfile.mkstemp(dir=STATE_DIR)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(dict(data, time=time.time()), f)
+        os.replace(tmp, self.path)
+
+
+# ---- modes: each returns (code, message, perfdata) ---------------------------
+# The perfdata fields of a mode and their order must not change: LibreNMS
+# writes them to the RRD by position. So no field is named after a node.
+
+def mode_health(c, a):
+    if c.graylog:
+        # Readable with the Reader role, and also without a Data Node.
+        d = c.call('/api/system/indexer/cluster/health')
+        shards = d.get('shards') or {}
+        status, active, nodes, pending = d.get('status'), shards.get('active', 0), None, None
+        moving = [shards.get(k, 0) for k in ('relocating', 'initializing', 'unassigned')]
+        name = 'Graylog'
+    else:
+        d = c.db('_cluster/health')
+        status, active = d.get('status'), d.get('active_shards', 0)
+        nodes, pending = d.get('number_of_nodes', 0), d.get('number_of_pending_tasks', 0)
+        moving = [d.get(k + '_shards', 0) for k in ('relocating', 'initializing', 'unassigned')]
+        name = clean(d.get('cluster_name'))
+    status = str(status).lower()
+    code = {'green': OK, 'yellow': WARNING, 'red': CRITICAL}.get(status, UNKNOWN)
+    msg = T('cluster %s is %s', '叢集 %s 狀態 %s') % (name, status)
+    if nodes is not None:
+        msg += T(', %d nodes', '，%d 個節點') % nodes
+        if a.nodes and nodes < a.nodes:
+            code = CRITICAL
+            msg += T(' (expected %d)', '（應有 %d 個）') % a.nodes
+    elif a.nodes:
+        raise Unknown(T('--nodes needs --via opensearch', '--nodes 只能搭配 --via opensearch'))
+    msg += T(', %d shards', '，%d 個分片') % active
+    if moving[2]:
+        msg += T(', %d unassigned', '，%d 個未配置') % moving[2]
+    if moving[0] or moving[1]:
+        msg += T(', %d relocating, %d initializing', '，%d 個搬移中、%d 個初始化中') % (moving[0], moving[1])
+    perf = ['active_shards=%d;;;0' % active, 'relocating=%d;;;0' % moving[0], 'initializing=%d;;;0' % moving[1],
+            'unassigned=%d;;;0' % moving[2]]
+    if nodes is not None:
+        perf += ['nodes=%d;;;0' % nodes, 'pending_tasks=%d;;;0' % pending]
+    return code, msg, perf
+
+
+def pick_nodes(rows, a, key='name'):
+    if a.node:
+        rows = [r for r in rows if r.get(key) == a.node]
+        if not rows:
+            raise Down(T('node %s is not in the cluster', '叢集裡沒有節點 %s') % a.node)
+    if not rows:
+        raise Unknown(T('no nodes returned', '沒有回傳任何節點'))
+    return rows
+
+
+def watermark(value, total):
+    """A watermark is a used percentage (85%, 0.85) or a free size (50gb)."""
+    s = str(value).strip().lower()
+    try:
+        if s.endswith('%'):
+            return float(s[:-1])
+        units = {'tb': 1024 ** 4, 'gb': 1024 ** 3, 'mb': 1024 ** 2, 'kb': 1024, 'b': 1}
+        for u in ('tb', 'gb', 'mb', 'kb', 'b'):
+            if s.endswith(u):
+                return 100 - float(s[:-len(u)]) * units[u] / total * 100
+        return float(s) * 100
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def mode_disk(c, a):
+    rows = c.cat('allocation', 'node,shards,disk.used,disk.avail,disk.total')
+    rows = [r for r in rows if num(r.get('disk.total')) > 0]     # drops UNASSIGNED
+    rows = pick_nodes(rows, a, 'node')
+    s = c.settings() if a.warning is None or a.critical is None else {}
+    base = 'cluster.routing.allocation.disk.'
+    enabled = yes(s.get(base + 'threshold_enabled', 'true'))
+    worst, code, used, total, notes = None, OK, 0.0, 0.0, []
+    for r in sorted(rows, key=lambda r: r['node']):
+        size, avail = num(r['disk.total']), num(r['disk.avail'])
+        pct = 100 - avail / size * 100      # what the watermarks are compared with
+        used, total = used + size - avail, total + size
+        w, k = a.warning, a.critical
+        if w is None:
+            w = (enabled and watermark(s.get(base + 'watermark.low', '85%'), size)) or 85.0
+        if k is None:
+            k = (enabled and watermark(s.get(base + 'watermark.high', '90%'), size)) or 90.0
+        level = grade(pct, w, k)
+        code = max(code, level)
+        notes.append('%s %.0f%%' % (clean(r['node']), pct))
+        if worst is None or (level, pct) > (worst[0], worst[1]):
+            worst = (level, pct, clean(r['node']), avail, w, k)
+    _, pct, node, avail, w, k = worst
+    msg = T('fullest node %s: %.1f%% used, %.0f GB free (warning %.0f%%, critical %.0f%%)',
+            '最滿的節點 %s：已用 %.1f%%，剩 %.0f GB（警告 %.0f%%、嚴重 %.0f%%）') % (node, pct, avail / GB, w, k)
+    if len(notes) > 1:
+        msg += T('; all: ', '；全部：') + ', '.join(notes[:10])
+    return code, msg, ['disk_max=%.2f%%;%.1f;%.1f;0;100' % (pct, w, k),
+                       'disk_total_used=%.2f%%;;;0;100' % (used / total * 100),
+                       'disk_free_min=%.1fGB;;;0' % (min(num(r['disk.avail']) for r in rows) / GB)]
+
+
+def busiest(c, a, column, label):
+    rows = pick_nodes(c.cat('nodes', 'name,' + column), a)
+    vals = sorted(((num(r.get(column), -1), clean(r.get('name'))) for r in rows), reverse=True)
+    if vals[0][0] < 0:
+        raise Unknown(T('no %s value returned', '沒有回傳 %s 的數值') % column)
+    pct, node = vals[0]
+    msg = T('%s: %s %.0f%%', '%s：%s %.0f%%') % (label, node, pct)
+    if len(vals) > 1:
+        msg += T('; all: ', '；全部：') + ', '.join('%s %.0f%%' % (n, v) for v, n in sorted(vals, key=lambda x: x[1])[:10])
+    return pct, msg, sum(max(v, 0) for v, _ in vals) / len(vals)
+
+
+def mode_memory(c, a):
+    pct, msg, avg = busiest(c, a, 'heap.percent', T('highest JVM heap', 'JVM 堆積最高'))
+    return (grade(pct, a.warning, a.critical), msg,
+            ['heap_max=%.0f%%;%g;%g;0;100' % (pct, a.warning, a.critical), 'heap_avg=%.1f%%;;;0;100' % avg])
+
+
+def mode_cpu(c, a):
+    pct, msg, avg = busiest(c, a, 'cpu', T('highest CPU', 'CPU 最高'))
+    return (grade(pct, a.warning, a.critical), msg,
+            ['cpu_max=%.0f%%;%g;%g;0;100' % (pct, a.warning, a.critical), 'cpu_avg=%.1f%%;;;0;100' % avg])
+
+
+def mode_queue(c, a):
+    rows = pick_nodes(c.cat('thread_pool/write,search', 'node_name,name,queue,rejected'), a, 'node_name')
+    queue = {'write': 0, 'search': 0}
+    now = {}
+    for r in rows:
+        pool = r.get('name')
+        if pool in queue:
+            queue[pool] = max(queue[pool], int(num(r.get('queue'))))
+            now['%s/%s' % (r.get('node_name'), pool)] = int(num(r.get('rejected')))
+    state = State(a)
+    old = state.load(a.max_gap).get('rejected')
+    state.save(rejected=now)
+    new = {'write': 0, 'search': 0}
+    for k, v in now.items():
+        if isinstance(old, dict) and k in old:
+            # The counter restarts at 0 with the node.
+            new[k.rsplit('/', 1)[1]] += v - old[k] if v >= old[k] else v
+    code = grade(max(queue.values()), a.warning, a.critical)
+    msg = T('longest queue: write %d, search %d', '最長佇列：寫入 %d、搜尋 %d') % (queue['write'], queue['search'])
+    if new['write'] or new['search']:
+        code = max(code, WARNING)
+        msg += T('; rejected since the last check: write %d, search %d', '；上次檢查後被拒絕：寫入 %d、搜尋 %d') % (
+            new['write'], new['search'])
+    return code, msg, ['queue_write=%d;%g;%g;0' % (queue['write'], a.warning, a.critical),
+                       'queue_search=%d;%g;%g;0' % (queue['search'], a.warning, a.critical),
+                       'rejected_write=%d;1;;0' % new['write'], 'rejected_search=%d;1;;0' % new['search']]
+
+
+def mode_writable(c, a):
+    blocks = (c.db('_cluster/state/blocks').get('blocks')) or {}
+    aliases = c.cat('aliases', 'alias,index')
+    active = dict((r['index'], r['alias']) for r in aliases if str(r.get('alias', '')).endswith('_deflector'))
+    problems = []
+    for b in (blocks.get('global') or {}).values():
+        problems.append(T('whole cluster: %s', '整個叢集：%s') % clean(b.get('description')))
+    flood = []
+    for index, found in (blocks.get('indices') or {}).items():
+        if index in active:
+            problems.append('%s: %s' % (index, ', '.join(T(*BLOCKS[i]) if i in BLOCKS else clean(b.get('description'))
+                                                         for i, b in sorted(found.items()))))
+        elif '12' in found:
+            flood.append(index)
+    if flood:
+        problems.append(T('%d other indices are read-only because a disk is full', '另有 %d 個索引因磁碟空間不足而唯讀') % len(flood))
+    perf = ['write_indices=%d;;;0' % len(active), 'blocked=%d;;1;0' % len(problems)]
+    if not active:
+        return CRITICAL, T('Graylog has no active write index (*_deflector)', '找不到 Graylog 正在寫入的索引（*_deflector）'), perf
+    if problems:
+        return CRITICAL, T('not writable: ', '無法寫入：') + '; '.join(sorted(problems)[:5]), perf
+    return OK, T('all %d active write indices accept data', '正在寫入的 %d 個索引都可以寫入') % len(active), perf
+
+
+def mode_shards(c, a):
+    h = c.db('_cluster/health')
+    data = int(num(h.get('number_of_data_nodes')))
+    if not data:
+        raise Down(T('the cluster has no data nodes', '叢集沒有資料節點'))
+    limit = int(num(c.settings().get('cluster.max_shards_per_node'), 1000))
+    # OpenSearch counts unassigned shards too when it refuses a new index.
+    count = sum(int(num(h.get(k))) for k in ('active_shards', 'initializing_shards', 'unassigned_shards'))
+    pct = count * 100.0 / (limit * data)
+    msg = T('%d shards of %d allowed (%.0f%%), %d data nodes x %d; at the limit Graylog cannot create new indices',
+            '%d 個分片，上限 %d（%.0f%%），%d 個資料節點 x %d；到上限後 Graylog 無法建立新索引') % (
+                count, limit * data, pct, data, limit)
+    return (grade(pct, a.warning, a.critical), msg,
+            ['shards_used=%.1f%%;%g;%g;0;100' % (pct, a.warning, a.critical), 'shards=%d;;;0;%d' % (count, limit * data)])
+
+
+def mode_datanodes(c, a):
+    if not c.graylog:
+        raise Unknown(T('the datanodes mode needs --via graylog', 'datanodes 模式要搭配 --via graylog'))
+    rows = c.call('/api/system/cluster/datanodes?per_page=100').get('elements')
+    if not isinstance(rows, list):
+        raise Unknown(T('unexpected answer from Graylog', 'Graylog 的回應格式不對'))
+    if not rows and a.nodes:
+        # Graylog lists only nodes that still report in, so "all down" is an empty list.
+        raise Down(T('no Data Node is reporting to Graylog (expected %d)', '沒有任何 Data Node 向 Graylog 回報（應有 %d 個）') % a.nodes)
+    if not rows:
+        raise Unknown(T('no Data Node is reporting to Graylog (use --nodes to make this critical)',
+                        '沒有任何 Data Node 向 Graylog 回報（加上 --nodes 就會視為嚴重）'))
+    code, notes, days, up = OK, [], [], 0
+    if a.nodes and len(rows) < a.nodes:
+        code = CRITICAL
+        notes.append(T('expected %d nodes', '應有 %d 個節點') % a.nodes)
+    for r in rows:
+        name, state = clean(r.get('hostname')), str(r.get('datanode_status')).upper()
+        if state == 'AVAILABLE':
+            up += 1
+        else:
+            code = CRITICAL
+            notes.append('%s %s' % (name, state))
+        if r.get('version_compatible') is False:
+            code = max(code, WARNING)
+            notes.append(T('%s version %s does not match Graylog', '%s 版本 %s 與 Graylog 不符') % (
+                name, clean(r.get('datanode_version')).split('+')[0]))
+        if r.get('cert_valid_until'):
+            until = datetime.datetime.strptime(r['cert_valid_until'][:19], '%Y-%m-%dT%H:%M:%S')
+            left = (until - datetime.datetime(1970, 1, 1)).total_seconds() - time.time()
+            days.append(left / 86400)
+            if days[-1] <= a.warning:
+                code = max(code, CRITICAL if days[-1] <= a.critical else WARNING)
+                notes.append(T('%s certificate expires in %.1f days', '%s 的憑證剩 %.1f 天') % (name, days[-1]))
+    msg = T('%d of %d Data Nodes available', '%d/%d 個 Data Node 正常') % (up, len(rows))
+    if notes:
+        msg += '; ' + '; '.join(notes[:6])
+    elif days:
+        msg += T(', certificates valid for %.0f more days', '，憑證最少還有 %.0f 天') % min(days)
+    return code, msg, ['datanodes=%d;;;0' % len(rows), 'available=%d;;;0' % up,
+                       'cert_days=%.1f;%g;%g' % (min(days) if days else 0, a.warning, a.critical)]
+
+
+MODES = {'health': mode_health, 'disk': mode_disk, 'memory': mode_memory, 'cpu': mode_cpu, 'queue': mode_queue,
+         'writable': mode_writable, 'shards': mode_shards, 'datanodes': mode_datanodes}
+
+
+def hold(a, code, msg):
+    """--consecutive: report WARNING/CRITICAL only from the Nth time in a row."""
+    state = State(a)
+    count = 0
+    if code in (WARNING, CRITICAL):
+        count = int(state.load(a.max_gap).get('count', 0)) + 1
+        if count < a.consecutive:
+            msg += T(' (%s %d of %d in a row, held as OK until %d)', '（連續第 %s %d/%d 次，未達 %d 次先回 OK）') % (
+                STATE[code], count, a.consecutive, a.consecutive)
+            code = OK
+    state.save(count=min(count, a.consecutive))
+    return code, msg
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(description='Check the OpenSearch / Data Node cluster behind Graylog')
+    p.add_argument('-H', '--host', required=True)
+    p.add_argument('-m', '--mode', required=True, choices=sorted(MODES))
+    p.add_argument('--via', choices=['opensearch', 'graylog'], default='opensearch')
+    p.add_argument('-P', '--port', type=int, help='default 9200, or 9000 with --via graylog')
+    p.add_argument('--http', action='store_true', help='plain HTTP instead of HTTPS')
+    p.add_argument('-k', '--insecure', action='store_true', help='do not verify the certificate')
+    p.add_argument('-f', '--config', help='credentials file (default %s)' % CONFIG)
+    p.add_argument('-w', '--warning', type=float)
+    p.add_argument('-c', '--critical', type=float)
+    p.add_argument('--node', help='look at this node only (disk, memory, cpu, queue)')
+    p.add_argument('--nodes', type=int, help='expected number of nodes (health, datanodes)')
+    p.add_argument('--consecutive', type=int, default=1, metavar='N', help='alert after N checks in a row')
+    p.add_argument('--max-gap', type=int, default=900, metavar='SEC', help='forget the previous check after this')
+    p.add_argument('-t', '--timeout', type=float, default=15)
+    p.add_argument('--lang', choices=['en', 'zh-tw'], default='en')
+    p.add_argument('-V', '--version', action='version', version='check_graylog_db ' + VERSION)
+    a = p.parse_args(argv)
+    if a.mode in DEFAULTS:
+        w, c = DEFAULTS[a.mode]
+        a.warning = w if a.warning is None else a.warning
+        a.critical = c if a.critical is None else a.critical
+    if a.consecutive > 1 and a.mode == 'queue':
+        p.error('--consecutive does not work with queue')
+    return a
+
+
+def main(argv=None):
+    global LANG
+    try:
+        a = parse(argv)
+    except SystemExit as e:
+        return UNKNOWN if e.code else OK
+    LANG = a.lang
+    perf = []
+    try:
+        code, msg, perf = MODES[a.mode](Client(a, load_config(a.config, a.host)), a)
+        if a.consecutive > 1:
+            code, msg = hold(a, code, msg)
+    except Down as e:
+        code, msg = CRITICAL, str(e)
+    except Unknown as e:
+        code, msg = UNKNOWN, str(e)
+    except Exception as e:      # never a traceback: it could show credentials
+        code, msg = UNKNOWN, T('unexpected data (%s)', '資料格式不符（%s）') % type(e).__name__
+    print('%s - %s%s' % (STATE[code], clean(msg), ' | ' + ' '.join(perf) if perf else ''))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
