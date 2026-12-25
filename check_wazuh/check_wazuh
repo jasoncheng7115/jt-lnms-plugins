@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""
+check_wazuh - LibreNMS/Nagios check for Wazuh through the manager API
+
+Modes (-m):
+    agents       agents that lost their connection
+    cluster      every node is in the cluster, with the same version
+    services     the manager daemons run, on every node
+
+Credentials are read from a file only (-f), never from the command line.
+
+Version: 1.0
+Author: Jason Cheng (Jason Tools) <jason@jason.tools>
+https://github.com/jasoncheng7115/jt-lnms-plugins
+
+Exit: 0 OK / 1 WARNING / 2 CRITICAL / 3 UNKNOWN
+"""
+
+import argparse
+import base64
+import configparser
+import datetime
+import fnmatch
+import json
+import os
+import ssl
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = '1.0'
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+STATE = ('OK', 'WARNING', 'CRITICAL', 'UNKNOWN')
+CONFIG = '/etc/librenms-checks/wazuh.ini'
+# The other daemons (agentlessd, csyslogd, integratord, maild, reportd) run only when configured.
+REQUIRED = ('wazuh-analysisd', 'wazuh-remoted', 'wazuh-db', 'wazuh-modulesd', 'wazuh-monitord', 'wazuh-authd',
+            'wazuh-execd', 'wazuh-apid')
+LANG = 'en'
+
+
+def T(en, zh):
+    return zh if LANG == 'zh-tw' else en
+
+
+class Unknown(Exception):
+    pass
+
+
+class Down(Exception):
+    pass
+
+
+def clean(text):
+    return ' '.join(str(text).replace('|', '/').split())
+
+
+def yes(value):
+    return str(value).strip().lower() in ('1', 'yes', 'true', 'on')
+
+
+def load_config(path, host):
+    """[default] merged with the section named after the host."""
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(path, encoding='utf-8') as f:
+            if stat.S_IMODE(os.fstat(f.fileno()).st_mode) & stat.S_IRWXO:
+                raise Unknown(T('%s must not be readable by other users (chmod 600)',
+                                '%s 不能讓其他使用者讀取（chmod 600）') % path)
+            cp.read_file(f)
+    except OSError as e:
+        raise Unknown(T('cannot read the credentials file %s: %s', '讀不到認證檔 %s：%s') % (path, e.strerror))
+    except configparser.Error:
+        raise Unknown(T('%s is not a valid ini file', '%s 不是正確的 ini 檔') % path)
+    conf = {}
+    for section in ('default', host):
+        if cp.has_section(section):
+            conf.update(cp.items(section))
+    if not conf.get('user') or not conf.get('password'):
+        raise Unknown(T('no user and password for %s in %s', '%s 在 %s 沒有設定 user 和 password') % (host, path))
+    return conf
+
+
+class Refused(Down):
+    """The API answers, but this request failed."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Unknown(T('unexpected redirect to %s', '被重新導向到 %s') % clean(newurl.split('?')[0]))
+
+
+class Client(object):
+    def __init__(self, a, conf):
+        host = a.host if ':' not in a.host else '[%s]' % a.host.strip('[]')
+        self.base = 'https://%s:%s' % (host, a.port or conf.get('port') or 55000)
+        self.timeout = a.timeout
+        try:
+            ctx = ssl.create_default_context(cafile=conf.get('ca') or None)
+        except (OSError, ssl.SSLError) as e:
+            raise Unknown(T('cannot load the CA file: %s', '無法載入 CA 檔：%s') % clean(e))
+        if a.insecure or yes(conf.get('insecure')):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                  urllib.request.HTTPSHandler(context=ctx), NoRedirect())
+        self.headers = {'User-Agent': 'check_wazuh/' + VERSION}
+        login = base64.b64encode(('%s:%s' % (conf['user'], conf['password'])).encode('utf-8')).decode('ascii')
+        self.headers['Authorization'] = 'Basic ' + login
+        d = self.call('/security/user/authenticate', post=True)
+        if not d.get('token'):
+            raise Unknown(T('login failed', '登入失敗'))
+        self.headers['Authorization'] = 'Bearer ' + d['token']
+
+    def call(self, path, post=False):
+        where = path.split('?')[0]
+        try:
+            with self.opener.open(urllib.request.Request(self.base + path, headers=self.headers,
+                                                         method='POST' if post else 'GET'), timeout=self.timeout) as r:
+                d = json.loads(r.read().decode('utf-8', 'replace'))
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise Unknown(T('login refused (HTTP 401), check user and password',
+                                '登入被拒絕（HTTP 401），請檢查帳號密碼'))
+            if e.code == 403:
+                raise Unknown(T('HTTP 403 on %s - the user needs agent:read and cluster:read',
+                                'HTTP 403：%s，使用者需要 agent:read 和 cluster:read') % where)
+            if e.code == 429:
+                raise Unknown(T('too many requests to the Wazuh API (HTTP 429)', 'Wazuh API 請求過多（HTTP 429）'))
+            try:
+                why = clean(json.loads(e.read().decode('utf-8', 'replace')).get('detail', ''))[:300]
+            except (ValueError, AttributeError):
+                why = ''
+            raise Refused('%s: HTTP %d %s' % (where, e.code, why))
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ssl.SSLError):
+                raise Unknown(T('TLS error: %s (set ca, or insecure = yes)', 'TLS 錯誤：%s（設定 ca，或 insecure = yes）')
+                              % clean(getattr(e.reason, 'verify_message', '') or e.reason.reason or e.reason))
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.base, clean(e.reason)))
+        except OSError as e:
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.base, clean(e) or 'timeout'))
+        except (ValueError, AttributeError):
+            raise Unknown(T('%s did not return JSON', '%s 回傳的不是 JSON') % path.split('?')[0])
+        if where != '/agents' and d.get('error') not in (0, None):
+            raise Unknown(T('%s: error %s', '%s：錯誤 %s') % (where, clean(d.get('error'))))
+        return d['data']
+
+    def items(self, path):
+        """An empty list means: not allowed. The API does not call that an error."""
+        rows = self.call(path)['affected_items']
+        if not rows:
+            raise Unknown(T('%s returned nothing - does the user have agent:read and cluster:read?',
+                            '%s 沒有回傳資料，使用者是否有 agent:read 和 cluster:read？') % path.split('?')[0])
+        return rows
+
+    def nodes(self):
+        """Cluster nodes, or None on a single manager."""
+        d = self.call('/cluster/status')
+        if d.get('enabled') != 'yes':
+            return None
+        if d.get('running') != 'yes':
+            raise Down(T('the cluster is enabled but not running', '叢集已啟用但沒有執行'))
+        return [r['info'] for r in self.items('/cluster/healthcheck')]
+
+
+def grade(value, warn, crit):
+    return CRITICAL if value >= crit else WARNING if value >= warn else OK
+
+
+def listed(names, limit=8):
+    names = list(names)
+    more = len(names) - limit
+    return ', '.join(names[:limit]) + (T(' and %d more', ' 等，另有 %d 個') % more if more > 0 else '')
+
+
+# ---- modes: each returns (code, message, perfdata) ---------------------------
+# The perfdata fields and their order must not change (RRD stores by position).
+
+def mode_agents(c, a):
+    rows, now = [], time.time()
+    while True:
+        page = c.items('/agents?select=id,name,status,lastKeepAlive&sort=id&limit=500&offset=%d' % len(rows))
+        rows += page
+        if len(page) < 500:
+            break
+    rows = [r for r in rows if r.get('id') != '000']        # the manager itself
+    count = {'active': 0, 'disconnected': 0, 'never_connected': 0, 'pending': 0}
+    gone, recent, down = [], 0, []
+    for r in rows:
+        name, state = clean(r.get('name')), r.get('status')
+        if name in a.agent and state != 'active':
+            down.append('%s (%s)' % (name, clean(state)))
+        if any(fnmatch.fnmatchcase(name, p) for p in a.ignore):
+            continue
+        if state == 'disconnected':
+            seen = datetime.datetime.strptime(r['lastKeepAlive'][:19], '%Y-%m-%dT%H:%M:%S')
+            hours = max(0.0, (now - seen.replace(tzinfo=datetime.timezone.utc).timestamp()) / 3600)
+            if hours < a.hours:
+                recent += 1
+                continue
+            gone.append((hours, name))
+        count[state] = count.get(state, 0) + 1
+    known = set(clean(r.get('name')) for r in rows)
+    down += [T('%s (not registered)', '%s（沒有註冊）') % n for n in a.agent if n not in known]
+    code, parts = grade(len(gone), a.warning, a.critical), []
+    if down:
+        code = CRITICAL
+        parts.append(T('not connected: ', '沒有連線：') + listed(down))
+    if gone:
+        parts.append(T('%d agents disconnected: %s', '%d 台 agent 斷線：%s') % (len(gone), listed(
+            T('%s (%s)', '%s（%s）') % (n, T('%.0f hours', '%.0f 小時') % h if h < 48 else T('%.0f days', '%.0f 天') % (h / 24))
+            for h, n in sorted(gone))))
+    parts.append(T('%d agents connected', '%d 台 agent 連線中') % count['active'])
+    if recent:
+        parts.append(T('%d disconnected for less than %g hours', '%d 台斷線不到 %g 小時') % (recent, a.hours))
+    if count['never_connected']:
+        parts.append(T('%d never connected', '%d 台從未連線') % count['never_connected'])
+    return code, '; '.join(parts), [
+        'active=%d;;;0' % count['active'], 'disconnected=%d;%g;%g;0' % (len(gone), a.warning, a.critical),
+        'never_connected=%d;;;0' % count['never_connected'], 'pending=%d;;;0' % count['pending']]
+
+
+def mode_cluster(c, a):
+    nodes = c.nodes()
+    if nodes is None:
+        raise Unknown(T('this manager is not in a cluster', '這台 manager 沒有使用叢集'))
+    code, parts = OK, []
+    versions = sorted(set(clean(n.get('version')) for n in nodes))
+    if len(versions) > 1:
+        code = WARNING
+        parts.append(T('different versions: ', '版本不一致：') + ', '.join(versions))
+    if a.nodes and len(nodes) < a.nodes:
+        code = CRITICAL
+        parts.insert(0, T('only %d of %d nodes connected', '只有 %d/%d 個節點連線') % (len(nodes), a.nodes))
+    parts.append(T('%d nodes: %s', '%d 個節點：%s') % (len(nodes), ', '.join(
+        T('%s (%s, %d agents)', '%s（%s，%d 台 agent）') % (clean(n.get('name')), clean(n.get('type')), n.get('n_active_agents') or 0)
+        for n in nodes)))
+    return code, '; '.join(parts), ['nodes=%d;;;0' % len(nodes)]
+
+
+def mode_services(c, a):
+    nodes = c.nodes()
+    if nodes is None:
+        status = [('', c.items('/manager/status')[0])]
+    else:
+        status = [(clean(n['name']), None) for n in nodes]
+    stopped, running = [], 0
+    for node, daemons in status:
+        if daemons is None:
+            try:
+                daemons = c.items('/cluster/%s/status' % urllib.parse.quote(node, safe=''))[0]
+            except Refused as e:        # a stopped daemon makes the node refuse the question
+                stopped.append('%s (%s)' % (node, e))
+                continue
+        needed = list(REQUIRED) + (['wazuh-clusterd'] if nodes else []) + [s for s in a.service if s not in REQUIRED]
+        for name in needed:
+            if daemons.get(name) == 'running':
+                running += 1
+            else:
+                stopped.append('%s%s (%s)' % (node + '/' if node else '', name, clean(daemons.get(name) or '?')))
+    parts = [T('not running: ', '沒有執行：') + listed(stopped, 12)] if stopped else []
+    parts.append(T('%d daemons running on %d nodes', '%d 個服務執行中，共 %d 個節點') % (running, len(status)))
+    return CRITICAL if stopped else OK, '; '.join(parts), ['running=%d;;;0' % running, 'stopped=%d;;1;0' % len(stopped)]
+
+
+MODES = {'agents': mode_agents, 'cluster': mode_cluster, 'services': mode_services}
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(description='Check Wazuh through the manager API')
+    p.add_argument('-H', '--host', required=True)
+    p.add_argument('-m', '--mode', required=True, choices=sorted(MODES))
+    p.add_argument('-w', '--warning', type=float, default=1, help='agents: disconnected agents (default 1)')
+    p.add_argument('-c', '--critical', type=float, help='agents: disconnected agents (default 10)')
+    p.add_argument('--hours', type=float, default=1, help='agents: count a disconnected agent after this time (default 1)')
+    p.add_argument('--agent', action='append', default=[], metavar='NAME',
+                   help='agents: CRITICAL when this one is not connected; repeatable')
+    p.add_argument('--ignore', action='append', default=[], metavar='PATTERN', help='agents: leave out, for example "nb-*"; repeatable')
+    p.add_argument('--nodes', type=int, help='cluster: CRITICAL with fewer nodes')
+    p.add_argument('--service', action='append', default=[], metavar='NAME',
+                   help='services: another daemon that must run, for example wazuh-maild; repeatable')
+    p.add_argument('-P', '--port', type=int, help='API port, default 55000')
+    p.add_argument('-f', '--config', default=CONFIG, help='credentials file (default %(default)s)')
+    p.add_argument('-k', '--insecure', action='store_true', help='do not verify the certificate')
+    p.add_argument('-t', '--timeout', type=float, default=20, help='per request')
+    p.add_argument('--lang', choices=['en', 'zh-tw'], default='en')
+    p.add_argument('-V', '--version', action='version', version='check_wazuh ' + VERSION)
+    a = p.parse_args(argv)
+    a.critical = max(10, a.warning) if a.critical is None else a.critical
+    if a.critical < a.warning:
+        p.error('-c must not be lower than -w')
+    return a
+
+
+def main(argv=None):
+    global LANG
+    try:
+        a = parse(argv)
+    except SystemExit as e:
+        return UNKNOWN if e.code else OK
+    LANG = a.lang
+    perf = []
+    try:
+        code, msg, perf = MODES[a.mode](Client(a, load_config(a.config, a.host)), a)
+    except Down as e:
+        code, msg = CRITICAL, str(e)
+    except Unknown as e:
+        code, msg = UNKNOWN, str(e)
+    except Exception as e:      # never a traceback: it could show credentials
+        code, msg = UNKNOWN, T('unexpected data (%s)', '資料格式不符（%s）') % type(e).__name__
+    print('%s - %s%s' % (STATE[code], clean(msg), ' | ' + ' '.join(perf) if perf else ''))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""
+check_lnms_proc - LibreNMS check: is a program running on a monitored device?
+
+Reads the process list (HOST-RESOURCES-MIB hrSWRun) with LibreNMS's own
+"lnms snmp:walk" command. LibreNMS already knows how to reach the device, so
+there are no SNMP credentials to configure and nothing to install on the host.
+
+Program arguments can contain passwords: they are searched, never printed.
+
+Version: 1.0
+Author: Jason Cheng (Jason Tools) <jason@jason.tools>
+https://github.com/jasoncheng7115/jt-lnms-plugins
+
+Exit: 0 OK / 1 WARNING / 2 CRITICAL / 3 UNKNOWN
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+VERSION = '1.0'
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+STATE = ('OK', 'WARNING', 'CRITICAL', 'UNKNOWN')
+MIB = 'HOST-RESOURCES-MIB::'
+NAME, PATH, ARGS, STATUS = 'hrSWRunName', 'hrSWRunPath', 'hrSWRunParameters', 'hrSWRunStatus'
+NAME_MAX = 15       # the Linux kernel, and so net-snmp, cuts names here
+LANG = 'en'
+
+
+def T(en, zh):
+    return zh if LANG == 'zh-tw' else en
+
+
+class Unknown(Exception):
+    pass
+
+
+def clean(text):
+    return ' '.join(str(text).replace('|', '/').split())
+
+
+def walk(a):
+    # "all", "odd" and wildcards are device specs too: accept one device only.
+    if not re.match(r'^[A-Za-z0-9][A-Za-z0-9.:_-]*$', a.device) or a.device.lower() in ('all', 'odd', 'even'):
+        raise Unknown(T('not a device name: %s', '不是設備名稱：%s') % clean(a.device))
+    cmd = [os.path.join(a.librenms, 'lnms'), 'snmp:walk', '--no-ansi', '-n', '-o', 'table', '--', a.device,
+           MIB + NAME, MIB + PATH, MIB + STATUS]
+    if a.args:
+        cmd.append(MIB + ARGS)
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           timeout=a.timeout, cwd=a.librenms)
+    except subprocess.TimeoutExpired:
+        raise Unknown(T('no answer within %g seconds', '%g 秒內沒有回應') % a.timeout)
+    except OSError as e:
+        raise Unknown(T('cannot run %s: %s', '無法執行 %s：%s') % (cmd[0], e.strerror))
+    out = r.stdout.decode('utf-8', 'replace')
+    if 'Device not found' in out:
+        raise Unknown(T('LibreNMS has no device %s (use -d)', 'LibreNMS 沒有設備 %s（請用 -d 指定）') % a.device)
+    if 'is not defined' in out:
+        raise Unknown(T('this LibreNMS has no "lnms snmp:walk" command', '這個版本的 LibreNMS 沒有 lnms snmp:walk 指令'))
+    if r.returncode:
+        raise Unknown(T('SNMP failed: %s', 'SNMP 失敗：%s') % (
+            T('no response from the device', '設備沒有回應') if 'Timeout' in out else T('exit code %d', '結束碼 %d') % r.returncode))
+    return out
+
+
+def processes(out):
+    rows, row = [], None
+    for line in out.splitlines():
+        if re.match(r'^\d+:\s*$', line):
+            row = {}
+            rows.append(row)
+            continue
+        m = re.match(r'^  HOST-RESOURCES-MIB::(\w+): ?(.*)$', line)
+        if m and row is not None:
+            row[m.group(1)] = m.group(2).strip().strip('"')
+    rows = [r for r in rows if r.get(NAME) or r.get(PATH)]
+    if not rows:
+        raise Unknown(T('the device returned no process list (does its SNMP view include hrSWRun?)',
+                        '設備沒有回傳程序清單（SNMP view 是否包含 hrSWRun？）'))
+    return [r for r in rows if r.get(STATUS) not in ('invalid', '4')]     # zombies
+
+
+def by_name(row, want):
+    names = (row.get(NAME, ''), os.path.basename(row.get(PATH, '')))
+    return want in names or (len(want) > NAME_MAX and want[:NAME_MAX] in names)
+
+
+def labels(wanted):
+    """RRD data source names: letters, digits, _ and -, at most 19, unique."""
+    out = []
+    for w in wanted:
+        base = re.sub(r'[^A-Za-z0-9_-]+', '_', w.rstrip('/').split('/')[-1]).strip('_')[:19] or 'process'
+        label, i = base, 2
+        while label in out:
+            label, i = '%s_%d' % (base[:16], i), i + 1
+        out.append(label)
+    return out
+
+
+def check(a):
+    rows = processes(walk(a))
+    wanted = [(p, sum(by_name(r, p) for r in rows)) for p in a.process]
+    wanted += [(t, sum(t in r.get(ARGS, '') or t in r.get(PATH, '') for r in rows)) for t in a.args]
+    missing = [w for w, n in wanted if n < a.min]
+    many = [w for w, n in wanted if a.max is not None and n > a.max]
+    count = dict(wanted)
+    parts = []
+    if missing:
+        parts.append(T('not running: ', '沒有執行：') + ', '.join(
+            w if not count[w] else '%s (%d < %d)' % (w, count[w], a.min) for w in missing))
+    if many:
+        parts.append(T('too many: ', '數量過多：') + ', '.join('%s (%d > %d)' % (w, count[w], a.max) for w in many))
+    good = [w for w, _ in wanted if w not in missing and w not in many]
+    if good:
+        parts.append(T('running: ', '執行中：') + ', '.join('%s (%d)' % (w, count[w]) for w in good))
+    perf = ["%s=%d;;;0" % (label, n) for label, (_, n) in zip(labels([w for w, _ in wanted]), wanted)]
+    return CRITICAL if missing else WARNING if many else OK, '; '.join(parts), perf
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(description='Check that programs are running, through the SNMP settings of LibreNMS')
+    p.add_argument('-H', '--host', required=True, help='device; LibreNMS adds this')
+    p.add_argument('-d', '--device', help='LibreNMS device ID or host name, when it is not the -H value')
+    p.add_argument('-p', '--process', action='append', default=[], metavar='NAME', help='program name, exact; repeatable')
+    p.add_argument('-a', '--args', action='append', default=[], metavar='TEXT',
+                   help='text in the path or arguments, for example a script; repeatable')
+    p.add_argument('--min', type=int, default=1, help='CRITICAL with fewer processes (default 1)')
+    p.add_argument('--max', type=int, help='WARNING with more processes')
+    p.add_argument('--librenms', default='/opt/librenms', help='LibreNMS directory (default %(default)s)')
+    p.add_argument('-t', '--timeout', type=float, default=45)
+    p.add_argument('--lang', choices=['en', 'zh-tw'], default='en')
+    p.add_argument('-V', '--version', action='version', version='check_lnms_proc ' + VERSION)
+    a = p.parse_args(argv)
+    if not a.process and not a.args:
+        p.error('-p or -a is required')
+    if any(not w.strip() for w in a.process + a.args):
+        p.error('empty -p or -a')
+    a.device = a.device or a.host
+    return a
+
+
+def main(argv=None):
+    global LANG
+    try:
+        a = parse(argv)
+    except SystemExit as e:
+        return UNKNOWN if e.code else OK
+    LANG = a.lang
+    perf = []
+    try:
+        code, msg, perf = check(a)
+    except Unknown as e:
+        code, msg = UNKNOWN, str(e)
+    except Exception as e:      # never a traceback: it could show arguments
+        code, msg = UNKNOWN, T('unexpected data (%s)', '資料格式不符（%s）') % type(e).__name__
+    print('%s - %s%s' % (STATE[code], clean(msg), ' | ' + ' '.join(perf) if perf else ''))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

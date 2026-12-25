@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""
+check_pbs - LibreNMS/Nagios check for Proxmox Backup Server through its API
+
+Read-only requests with an API token; nothing to install on the backup server.
+
+Modes (-m):
+    datastore    space used, and datastores that cannot be read
+    backup       age of the newest backup of every guest or host
+    verify       backups that failed verification
+    tasks        tasks that failed in the last hours
+
+Credentials are read from a file only (-f), never from the command line.
+
+Version: 1.0
+Author: Jason Cheng (Jason Tools) <jason@jason.tools>
+https://github.com/jasoncheng7115/jt-lnms-plugins
+
+Exit: 0 OK / 1 WARNING / 2 CRITICAL / 3 UNKNOWN
+"""
+
+import argparse
+import configparser
+import fnmatch
+import json
+import os
+import ssl
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = '1.0'
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+STATE = ('OK', 'WARNING', 'CRITICAL', 'UNKNOWN')
+CONFIG = '/etc/librenms-checks/pbs.ini'
+DEFAULTS = {'datastore': (80, 90), 'backup': (26, 50), 'verify': (1, 1), 'tasks': (1, 10)}
+LANG = 'en'
+
+
+def T(en, zh):
+    return zh if LANG == 'zh-tw' else en
+
+
+class Unknown(Exception):
+    pass
+
+
+class Down(Exception):
+    pass
+
+
+def clean(text):
+    return ' '.join(str(text).replace('|', '/').split())
+
+
+def yes(value):
+    return str(value).strip().lower() in ('1', 'yes', 'true', 'on')
+
+
+def load_config(path, host):
+    """[default] merged with the section named after the host."""
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(path, encoding='utf-8') as f:
+            if stat.S_IMODE(os.fstat(f.fileno()).st_mode) & stat.S_IRWXO:
+                raise Unknown(T('%s must not be readable by other users (chmod 600)',
+                                '%s 不能讓其他使用者讀取（chmod 600）') % path)
+            cp.read_file(f)
+    except OSError as e:
+        raise Unknown(T('cannot read the credentials file %s: %s', '讀不到認證檔 %s：%s') % (path, e.strerror))
+    except configparser.Error:
+        raise Unknown(T('%s is not a valid ini file', '%s 不是正確的 ini 檔') % path)
+    conf = {}
+    for section in ('default', host):
+        if cp.has_section(section):
+            conf.update(cp.items(section))
+    if not conf.get('token_id') or not conf.get('token_secret'):
+        raise Unknown(T('no token_id and token_secret for %s in %s', '%s 在 %s 沒有設定 token_id 和 token_secret') % (host, path))
+    return conf
+
+
+class Refused(Down):
+    """The server answers, but this request failed."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Unknown(T('unexpected redirect to %s', '被重新導向到 %s') % clean(newurl.split('?')[0]))
+
+
+class Client(object):
+    def __init__(self, a, conf):
+        host = a.host if ':' not in a.host else '[%s]' % a.host.strip('[]')
+        self.base = 'https://%s:%s' % (host, a.port or conf.get('port') or 8007)
+        self.timeout = a.timeout
+        try:
+            ctx = ssl.create_default_context(cafile=conf.get('ca') or None)
+        except (OSError, ssl.SSLError) as e:
+            raise Unknown(T('cannot load the CA file: %s', '無法載入 CA 檔：%s') % clean(e))
+        if a.insecure or yes(conf.get('insecure')):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                  urllib.request.HTTPSHandler(context=ctx), NoRedirect())
+        self.headers = {'User-Agent': 'check_pbs/' + VERSION}
+        self.headers['Authorization'] = 'PBSAPIToken=%s:%s' % (conf['token_id'], conf['token_secret'])
+
+    def call(self, path):
+        where = path.split('?')[0]
+        try:
+            with self.opener.open(urllib.request.Request(self.base + '/api2/json' + path, headers=self.headers),
+                                  timeout=self.timeout) as r:
+                return json.loads(r.read().decode('utf-8', 'replace')).get('data')
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise Unknown(T('login refused (HTTP 401), check token_id and token_secret',
+                                '登入被拒絕（HTTP 401），請檢查 token_id 和 token_secret'))
+            if e.code == 403:
+                raise Unknown(T('HTTP 403 on %s - the token needs the Audit role', 'HTTP 403：%s，權杖需要 Audit 角色') % where)
+            # PBS puts the reason in the body as plain text.
+            why = clean(e.read(300).decode('utf-8', 'replace'))
+            raise Refused('%s: HTTP %d %s' % (where, e.code, why))
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ssl.SSLError):
+                raise Unknown(T('TLS error: %s (set ca, or insecure = yes)', 'TLS 錯誤：%s（設定 ca，或 insecure = yes）')
+                              % clean(getattr(e.reason, 'verify_message', '') or e.reason.reason or e.reason))
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.base, clean(e.reason)))
+        except OSError as e:
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.base, clean(e) or 'timeout'))
+        except (ValueError, AttributeError):
+            raise Unknown(T('%s did not return JSON', '%s 回傳的不是 JSON') % path.split('?')[0])
+
+    def rows(self, path):
+        d = self.call(path)
+        if not isinstance(d, list):
+            raise Unknown(T('unexpected answer from %s', '%s 的回應格式不對') % path.split('?')[0])
+        return d
+
+    def stores(self, a):
+        """Names of the datastores to check. The API leaves out what the token may not see."""
+        seen = [r['store'] for r in self.rows('/admin/datastore')]
+        missing = [n for n in a.name if n not in seen]
+        if missing:
+            raise Unknown(T('datastore not found, or no Audit role on it: %s', '找不到儲存區，或沒有它的 Audit 角色：%s')
+                          % ', '.join(missing))
+        if not seen:
+            raise Unknown(T('no datastore visible - give the token (and its user) the Audit role on /',
+                            '看不到任何儲存區，請在 / 給權杖 (和它的使用者) Audit 角色'))
+        return a.name or seen
+
+    def in_namespaces(self, store, what):
+        """(namespace, row) for groups or snapshots of every namespace."""
+        base = '/admin/datastore/%s/' % urllib.parse.quote(store, safe='')
+        for n in self.rows(base + 'namespace'):
+            ns = n.get('ns') or ''
+            for r in self.rows(base + what + ('?ns=' + urllib.parse.quote(ns, safe='') if ns else '')):
+                yield ns, r
+
+
+def grade(value, warn, crit):
+    return CRITICAL if value >= crit else WARNING if value >= warn else OK
+
+
+def listed(names, limit=8):
+    names = sorted(names)
+    more = len(names) - limit
+    return ', '.join(names[:limit]) + (T(' and %d more', ' 等，另有 %d 個') % more if more > 0 else '')
+
+
+# ---- modes: each returns (code, message, perfdata) ---------------------------
+# The perfdata fields and their order must not change (RRD stores by position).
+
+def mode_datastore(c, a):
+    code, broken, parts, top = OK, [], [], 0.0
+    for name in c.stores(a):
+        # One request each: /status/datastore-usage fails as a whole when one datastore is broken.
+        try:
+            r = c.call('/admin/datastore/%s/status' % urllib.parse.quote(name, safe='')) or {}
+        except Refused as e:
+            broken.append('%s (%s)' % (name, e))
+            continue
+        if not r.get('total'):
+            broken.append('%s (%s)' % (name, T('no data', '沒有資料')))
+            continue
+        # Like the PBS web interface: used of what is usable, so reserved blocks count as used.
+        pct = 100.0 * (r['total'] - r['avail']) / r['total']
+        top = max(top, pct)
+        code = max(code, grade(pct, a.warning, a.critical))
+        parts.append(T('%s %.1f%% used, %.1f GiB free', '%s 已用 %.1f%%，剩 %.1f GiB') % (name, pct, r['avail'] / 1024.0 ** 3))
+    if broken:
+        code = CRITICAL
+        parts.insert(0, T('cannot be read: ', '無法讀取：') + ', '.join(broken))
+    return code, '; '.join(parts), ['usage=%.2f%%;%g;%g;0;100' % (top, a.warning, a.critical),
+                                    'unreadable=%d;;1;0' % len(broken)]
+
+
+def group_name(store, ns, r):
+    return '/'.join(x for x in (store, ns, r['backup-type'], r['backup-id']) if x)
+
+
+def ignored(name, r, patterns):
+    short = '%s/%s' % (r['backup-type'], r['backup-id'])
+    return any(fnmatch.fnmatchcase(short, p) or fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+def mode_backup(c, a):
+    now, newest = time.time(), {}
+    for store in c.stores(a):
+        for ns, r in c.in_namespaces(store, 'groups'):
+            name = group_name(store, ns, r)
+            if not ignored(name, r, a.ignore):
+                newest[name] = (now - r['last-backup']) / 3600.0
+    missing = [g for g in a.group if not any(n == g or n.endswith('/' + g) for n in newest)]
+    named = [n for n in newest if any(n == g or n.endswith('/' + g) for g in a.group)]
+    retired = [n for n, h in newest.items() if a.retired and h > a.retired * 24 and n not in named]
+    ages = dict((n, h) for n, h in newest.items() if n not in retired)
+    if not ages and not missing:
+        raise Unknown(T('no backups found', '找不到任何備份'))
+    late = [n for n, h in ages.items() if h >= a.warning]
+    oldest = max(ages.values()) if ages else 0.0
+    code, parts = grade(oldest, a.warning, a.critical), []
+    if missing:
+        code = CRITICAL
+        parts.append(T('no backup at all: ', '完全沒有備份：') + listed(missing))
+    if late:
+        late.sort(key=lambda n: -ages[n])
+        parts.append(T('no recent backup: ', '太久沒有備份：') + ', '.join(
+            T('%s (%.0f hours)', '%s（%.0f 小時）') % (n, ages[n]) for n in late[:8])
+            + (T(' and %d more', ' 等，另有 %d 個') % (len(late) - 8) if len(late) > 8 else ''))
+    parts.append(T('%d of %d have a recent backup', '%d/%d 個有近期備份') % (len(ages) - len(late), len(ages) + len(missing)))
+    if retired:
+        parts.append(T('%d not backed up for %g days are left out', '%d 個超過 %g 天沒有備份，不列入') % (len(retired), a.retired))
+    return code, '; '.join(parts), ['groups=%d;;;0' % len(ages), 'late=%d;;;0' % (len(late) + len(missing)),
+                                    'oldest_hours=%.1f;%g;%g;0' % (oldest, a.warning, a.critical)]
+
+
+def mode_verify(c, a):
+    total, bad, never = 0, [], 0
+    for store in c.stores(a):
+        for ns, r in c.in_namespaces(store, 'snapshots'):
+            name = group_name(store, ns, r)
+            if ignored(name, r, a.ignore):
+                continue
+            total += 1
+            state = (r.get('verification') or {}).get('state')
+            if state == 'failed':
+                bad.append('%s %s' % (name, time.strftime('%Y-%m-%d %H:%M', time.localtime(r['backup-time']))))
+            elif not state:
+                never += 1
+    parts = []
+    if bad:
+        parts.append(T('%d backups failed verification: %s', '%d 份備份驗證失敗：%s') % (len(bad), listed(bad)))
+    parts.append(T('%d backups, %d not verified yet', '共 %d 份備份，%d 份還沒驗證') % (total, never))
+    return CRITICAL if bad else OK, '; '.join(parts), ['snapshots=%d;;;0' % total, 'failed=%d;;1;0' % len(bad),
+                                                       'unverified=%d;;;0' % never]
+
+
+def mode_tasks(c, a):
+    # Without this right the API silently returns only the token's own tasks.
+    rights = (c.call('/access/permissions?path=/system/tasks') or {}).get('/system/tasks') or {}
+    if 'Sys.Audit' not in rights:
+        raise Unknown(T('the token (and its user) needs the Audit role on /', '權杖 (和它的使用者) 需要 / 的 Audit 角色'))
+    since = int(time.time() - a.hours * 3600)
+    failed, warned = {}, 0
+    for r in c.rows('/nodes/localhost/tasks?errors=1&limit=1000&since=%d' % since):
+        if not r.get('endtime') or any(fnmatch.fnmatchcase(r.get('worker_type') or '', p) for p in a.ignore):
+            continue
+        status = clean(r.get('status'))
+        if status.startswith('WARNINGS'):
+            warned += 1
+        elif status != 'OK':
+            what = ('%s %s' % (r.get('worker_type'), r.get('worker_id') or '')).strip()
+            failed.setdefault(what, []).append(status)
+    count = sum(len(v) for v in failed.values())
+    parts = []
+    if count:
+        parts.append(T('%d tasks failed in %g hours: %s', '%d 個工作失敗（%g 小時內）：%s') % (count, a.hours, listed(
+            '%s%s: %s' % (clean(w), ' x%d' % len(s) if len(s) > 1 else '', s[0][:100]) for w, s in failed.items())))
+    else:
+        parts.append(T('no failed tasks in %g hours', '%g 小時內沒有失敗的工作') % a.hours)
+    if warned:
+        parts.append(T('%d finished with warnings', '%d 個有警告') % warned)
+    return grade(count, a.warning, a.critical), '; '.join(parts), [
+        'failed=%d;%g;%g;0' % (count, a.warning, a.critical), 'warnings=%d;;;0' % warned]
+
+
+MODES = {'datastore': mode_datastore, 'backup': mode_backup, 'verify': mode_verify, 'tasks': mode_tasks}
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(description='Check Proxmox Backup Server through its API')
+    p.add_argument('-H', '--host', required=True)
+    p.add_argument('-m', '--mode', required=True, choices=sorted(MODES))
+    p.add_argument('-w', '--warning', type=float, help='datastore: %%; backup: hours; tasks: failed tasks')
+    p.add_argument('-c', '--critical', type=float)
+    p.add_argument('--name', action='append', default=[], metavar='DATASTORE', help='only this datastore; repeatable')
+    p.add_argument('--group', action='append', default=[], metavar='TYPE/ID',
+                   help='backup: must have a backup, for example vm/100; repeatable')
+    p.add_argument('--ignore', action='append', default=[], metavar='PATTERN',
+                   help='leave out a group (vm/100, ct/9*) or, for tasks, a task type; repeatable')
+    p.add_argument('--retired', type=float, default=0, metavar='DAYS',
+                   help='backup: leave out groups without a backup for this many days (default: none)')
+    p.add_argument('--hours', type=float, default=24, help='tasks: period (default 24)')
+    p.add_argument('-P', '--port', type=int, help='API port, default 8007')
+    p.add_argument('-f', '--config', default=CONFIG, help='credentials file (default %(default)s)')
+    p.add_argument('-k', '--insecure', action='store_true', help='do not verify the certificate')
+    p.add_argument('-t', '--timeout', type=float, default=20, help='per request')
+    p.add_argument('--lang', choices=['en', 'zh-tw'], default='en')
+    p.add_argument('-V', '--version', action='version', version='check_pbs ' + VERSION)
+    a = p.parse_args(argv)
+    w, c = DEFAULTS[a.mode]
+    a.warning = w if a.warning is None else a.warning
+    a.critical = max(c, a.warning) if a.critical is None else a.critical
+    if a.critical < a.warning:
+        p.error('-c must not be lower than -w')
+    if a.retired and a.retired * 24 <= a.critical:
+        p.error('--retired must be longer than -c, or no backup would ever become CRITICAL')
+    return a
+
+
+def main(argv=None):
+    global LANG
+    try:
+        a = parse(argv)
+    except SystemExit as e:
+        return UNKNOWN if e.code else OK
+    LANG = a.lang
+    perf = []
+    try:
+        code, msg, perf = MODES[a.mode](Client(a, load_config(a.config, a.host)), a)
+    except Down as e:
+        code, msg = CRITICAL, str(e)
+    except Unknown as e:
+        code, msg = UNKNOWN, str(e)
+    except Exception as e:      # never a traceback: it could show credentials
+        code, msg = UNKNOWN, T('unexpected data (%s)', '資料格式不符（%s）') % type(e).__name__
+    print('%s - %s%s' % (STATE[code], clean(msg), ' | ' + ' '.join(perf) if perf else ''))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

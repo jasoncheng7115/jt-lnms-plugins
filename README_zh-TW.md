@@ -19,6 +19,9 @@
 | [check_pmg_queue](check_pmg_queue/) | v1.0 | LibreNMS 主機 | Python 3 | Proxmox Mail Gateway 的 Postfix 佇列筆數 |
 | [check_pmg](check_pmg/) | v1.0 | LibreNMS 主機 | Python 3 | 透過 API 檢查 Proxmox Mail Gateway：服務、佇列、病毒碼、叢集、憑證、郵件量 (取代 check_pmg_queue) |
 | [check_zimbra](check_zimbra/) | v1.0 | LibreNMS 主機 | Python 3 | 向管理 API 送一次請求，檢查所有 Zimbra 服務 |
+| [check_lnms_proc](check_lnms_proc/) | v1.0 | LibreNMS 主機 | Python 3 | 透過 SNMP 檢查設備上的程式是否在執行，沿用 LibreNMS 的 SNMP 設定 |
+| [check_pbs](check_pbs/) | v1.0 | LibreNMS 主機 | Python 3 | Proxmox Backup Server：儲存區空間、備份時間、驗證失敗、工作失敗 |
+| [check_wazuh](check_wazuh/) | v1.0 | LibreNMS 主機 | Python 3 | Wazuh：斷線的 agent、叢集節點、manager 服務 |
 | [check_pve](check_pve/) | v1.1 | LibreNMS 主機 | Python 3 | Proxmox VE 節點與叢集：IO wait、CPU、記憶體、儲存、磁碟健康、服務、仲裁、ZFS、Ceph；可設連續 N 次才告警 (取代 check_pve.py) |
 | [check_pve_cephosd](check_pve_cephosd/) | v1.1 | LibreNMS 主機 | Python 3 | Proxmox VE 節點上 down 的 Ceph OSD |
 | [check_udp_nmap](check_udp_nmap/) | v1.1 | LibreNMS 主機 | bash＋nmap | UDP 連接埠是否在聽 |
