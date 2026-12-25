@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""
+check_zimbra - LibreNMS/Nagios check for all Zimbra services in one request
+
+Asks the Zimbra admin API (GetServiceStatus) for the state of every enabled
+service on every server. Zimbra fills that data itself: cron runs
+"zmcontrol status" every 2 minutes and the logger service stores the result.
+
+Credentials are read from a file only (-f), never from the command line. The
+login token is kept in a private directory and used again until it expires.
+
+Version: 1.0
+Author: Jason Cheng (Jason Tools) <jason@jason.tools>
+https://github.com/jasoncheng7115/jt-lnms-plugins
+
+Exit: 0 OK / 1 WARNING / 2 CRITICAL / 3 UNKNOWN
+"""
+
+import argparse
+import configparser
+import hashlib
+import json
+import os
+import ssl
+import stat
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+VERSION = '1.0'
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+STATE = ('OK', 'WARNING', 'CRITICAL', 'UNKNOWN')
+CONFIG = '/etc/librenms-checks/zimbra.ini'
+STATE_DIR = '/var/tmp/check_zimbra'
+LANG = 'en'
+
+
+def T(en, zh):
+    return zh if LANG == 'zh-tw' else en
+
+
+class Unknown(Exception):
+    pass
+
+
+class Down(Exception):
+    pass
+
+
+class AuthNeeded(Exception):
+    pass
+
+
+def clean(text):
+    return ' '.join(str(text).replace('|', '/').split())
+
+
+def yes(value):
+    return str(value).strip().lower() in ('1', 'yes', 'true', 'on')
+
+
+def load_config(path, host):
+    """[default] merged with the section named after the host."""
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(path, encoding='utf-8') as f:
+            if stat.S_IMODE(os.fstat(f.fileno()).st_mode) & stat.S_IRWXO:
+                raise Unknown(T('%s must not be readable by other users (chmod 600)',
+                                '%s 不能讓其他使用者讀取（chmod 600）') % path)
+            cp.read_file(f)
+    except OSError as e:
+        raise Unknown(T('cannot read the credentials file %s: %s', '讀不到認證檔 %s：%s') % (path, e.strerror))
+    except configparser.Error:
+        raise Unknown(T('%s is not a valid ini file', '%s 不是正確的 ini 檔') % path)
+    conf = {}
+    for section in ('default', host):
+        if cp.has_section(section):
+            conf.update(cp.items(section))
+    if not conf.get('user') or not conf.get('password'):
+        raise Unknown(T('no user and password for %s in %s', '%s 在 %s 沒有設定 user 和 password') % (host, path))
+    return conf
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Unknown(T('unexpected redirect to %s', '被重新導向到 %s') % clean(newurl.split('?')[0]))
+
+
+class TokenFile(object):
+    """Every login adds a token to the account in LDAP, so use one until it expires."""
+
+    def __init__(self, *key):
+        self.path = None
+        try:
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            st = os.lstat(STATE_DIR)
+        except OSError:
+            return
+        # /var/tmp is world-writable: trust the directory only if it is ours.
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o077:
+            self.path = os.path.join(STATE_DIR, hashlib.sha256('\0'.join(key).encode('utf-8')).hexdigest()[:32])
+
+    def load(self):
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+            return d['token'] if d['until'] > time.time() else None
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+
+    def save(self, token, seconds):
+        if self.path:
+            fd, tmp = tempfile.mkstemp(dir=STATE_DIR)
+            with os.fdopen(fd, 'w') as f:
+                json.dump({'token': token, 'until': time.time() + seconds}, f)
+            os.replace(tmp, self.path)
+
+
+class Zimbra(object):
+    def __init__(self, a, conf):
+        host = a.host if ':' not in a.host else '[%s]' % a.host.strip('[]')
+        self.where = '%s:%s' % (host, a.port or conf.get('port') or 7071)
+        self.url = 'https://%s/service/admin/soap/' % self.where
+        self.conf, self.timeout = conf, a.timeout
+        try:
+            ctx = ssl.create_default_context(cafile=conf.get('ca') or None)
+        except (OSError, ssl.SSLError) as e:
+            raise Unknown(T('cannot load the CA file: %s', '無法載入 CA 檔：%s') % clean(e))
+        if a.insecure or yes(conf.get('insecure')):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                  urllib.request.HTTPSHandler(context=ctx), NoRedirect())
+
+    def soap(self, request, token=None, **body):
+        context = {'_jsns': 'urn:zimbra', 'format': {'type': 'js'}, 'userAgent': {'name': 'check_zimbra', 'version': VERSION}}
+        if token:
+            context['authToken'] = {'_content': token}
+        req = {'Header': {'context': context}, 'Body': {request + 'Request': dict(body, _jsns='urn:zimbraAdmin')}}
+        try:
+            with self.opener.open(urllib.request.Request(self.url, data=json.dumps(req).encode('utf-8'),
+                                                         headers={'Content-Type': 'application/json'}),
+                                  timeout=self.timeout) as r:
+                d = json.loads(r.read().decode('utf-8', 'replace'))
+        except urllib.error.HTTPError as e:
+            # A SOAP fault comes with HTTP 500 and the reason in the body.
+            try:
+                d = json.loads(e.read().decode('utf-8', 'replace'))
+                d['Body']['Fault']
+            except (ValueError, KeyError, TypeError):
+                raise Down(T('HTTP %d from the Zimbra admin API', 'Zimbra 管理 API 回應 HTTP %d') % e.code)
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ssl.SSLError):
+                raise Unknown(T('TLS error: %s (set ca, or insecure = yes)', 'TLS 錯誤：%s（設定 ca，或 insecure = yes）')
+                              % clean(getattr(e.reason, 'verify_message', '') or e.reason.reason or e.reason))
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.where, clean(e.reason)))
+        except OSError as e:
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.where, clean(e) or 'timeout'))
+        except ValueError:
+            raise Unknown(T('%s did not return JSON', '%s 回傳的不是 JSON') % self.where)
+        fault = d.get('Body', {}).get('Fault')
+        if fault:
+            code = clean(fault.get('Detail', {}).get('Error', {}).get('Code', '?'))
+            if token and code in ('service.AUTH_REQUIRED', 'service.AUTH_EXPIRED'):
+                raise AuthNeeded()
+            if code.startswith('account.'):
+                raise Unknown(T('login refused (%s), check user and password', '登入被拒絕（%s），請檢查帳號密碼') % code)
+            if code == 'service.PERM_DENIED':
+                raise Unknown(T('permission denied - the account needs the right getServiceStatus', '權限不足，帳號需要 getServiceStatus 權限'))
+            raise Unknown(T('Zimbra answered %s', 'Zimbra 回應 %s') % code)
+        return d['Body'][request + 'Response']
+
+    def ask(self, name):
+        cache = TokenFile(self.url, self.conf['user'], self.conf['password'])
+        token = cache.load()
+        if token:
+            try:
+                return self.soap(name, token)
+            except AuthNeeded:
+                pass            # expired early or the server restarted: log in once more
+        d = self.soap('Auth', name=self.conf['user'], password=self.conf['password'])
+        token = d['authToken'][0]['_content'] if isinstance(d['authToken'], list) else d['authToken']
+        cache.save(token, float(d.get('lifetime', 0)) / 1000 * 0.8)
+        try:
+            return self.soap(name, token)
+        except AuthNeeded:
+            raise Unknown(T('Zimbra does not accept its own login token', 'Zimbra 不接受剛取得的登入權杖'))
+
+
+def check(a):
+    rows = Zimbra(a, load_config(a.config, a.host)).ask('GetServiceStatus').get('status') or []
+    if a.server:
+        rows = [r for r in rows if r.get('server') == a.server]
+    if not rows:
+        raise Unknown(T('no service status returned: is the logger service enabled, and does the account have the right getServiceStatus?',
+                        '沒有回傳任何服務狀態：logger 服務是否啟用？帳號是否有 getServiceStatus 權限？'))
+    servers = sorted(set(clean(r.get('server')) for r in rows))
+    now, stopped, running, seen, times = time.time(), [], [], set(), {}
+    for r in sorted(rows, key=lambda r: (str(r.get('server')), str(r.get('service')))):
+        name, server = clean(r.get('service')), clean(r.get('server'))
+        seen.add(name)
+        # A service the logger knows nothing about gets the current time, so the
+        # newest sample is not the age: use the time most services share.
+        times.setdefault(server, []).append(float(r.get('t') or 0))
+        if name in a.ignore_service:
+            continue
+        label = name if len(servers) == 1 else '%s/%s' % (server.split('.')[0], name)
+        (running if str(r.get('_content')).strip() == '1' else stopped).append(label)
+    stopped += [T('%s (not enabled)', '%s（未啟用）') % s for s in a.service if s not in seen]
+    age = max(0.0, max(now - sorted(t)[len(t) // 2] for t in times.values()) / 60)
+    code, parts = OK, []
+    if stopped:
+        code = CRITICAL
+        parts.append(T('not running: ', '沒有執行：') + ', '.join(stopped))
+    if age > a.max_age:
+        code = max(code, WARNING)
+        parts.append(T('the status is %.0f minutes old, check zmlogger, rsyslog and the zimbra crontab',
+                       '狀態資料已是 %.0f 分鐘前，請檢查 zmlogger、rsyslog 和 zimbra 的 crontab') % age)
+    parts.append(T('%d services running: %s', '%d 個服務執行中：%s') % (len(running), ', '.join(running)))
+    return code, '; '.join(parts), ['running=%d;;;0' % len(running), 'stopped=%d;;1;0' % len(stopped),
+                                    'age_min=%.1f;%g;;0' % (age, a.max_age)]
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(description='Check all Zimbra services through the admin API')
+    p.add_argument('-H', '--host', required=True)
+    p.add_argument('-P', '--port', type=int, help='admin port, default 7071')
+    p.add_argument('-f', '--config', default=CONFIG, help='credentials file (default %(default)s)')
+    p.add_argument('-k', '--insecure', action='store_true', help='do not verify the certificate')
+    p.add_argument('--server', help='only this Zimbra server (default: all of them)')
+    p.add_argument('--service', action='append', default=[], metavar='NAME', help='must be enabled; repeatable')
+    p.add_argument('--ignore-service', action='append', default=[], metavar='NAME', help='repeatable')
+    p.add_argument('--max-age', type=float, default=15, metavar='MIN', help='WARNING when the status is older')
+    p.add_argument('-t', '--timeout', type=float, default=20)
+    p.add_argument('--lang', choices=['en', 'zh-tw'], default='en')
+    p.add_argument('-V', '--version', action='version', version='check_zimbra ' + VERSION)
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    global LANG
+    try:
+        a = parse(argv)
+    except SystemExit as e:
+        return UNKNOWN if e.code else OK
+    LANG = a.lang
+    perf = []
+    try:
+        code, msg, perf = check(a)
+    except Down as e:
+        code, msg = CRITICAL, str(e)
+    except Unknown as e:
+        code, msg = UNKNOWN, str(e)
+    except Exception as e:      # never a traceback: it could show credentials
+        code, msg = UNKNOWN, T('unexpected data (%s)', '資料格式不符（%s）') % type(e).__name__
+    print('%s - %s%s' % (STATE[code], clean(msg), ' | ' + ' '.join(perf) if perf else ''))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
