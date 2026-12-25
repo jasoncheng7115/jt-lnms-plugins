@@ -3,7 +3,7 @@
 """
 check_nextcloud - LibreNMS/Nagios service check for a Nextcloud server
 
-Language: -l zh-tw|en (default zh-tw).
+Language: -l en|zh-tw (default en).
 
 One plugin, one aspect per service (-C):
     status    status.php: installed, maintenance mode, pending DB upgrade
@@ -31,7 +31,7 @@ No check needs an admin account:
 Replaces check_nextcloud.py (BornToBeRoot), whose "apps" check crashes on
 Nextcloud 28+ because serverinfo skips the app list unless asked for it.
 
-Version: 2.1
+Version: 2.2
 Author: Jason Cheng (Jason Tools) <jason@jason.tools>
 https://github.com/jasoncheng7115/jt-lnms-plugins
 License: AGPL-3.0-or-later
@@ -262,7 +262,7 @@ class Nextcloud(object):
     def get(self, path, auth=True, token_ok=False):
         req = urllib.request.Request(self.base + path, headers={
             'Accept': 'application/json', 'OCS-APIRequest': 'true',
-            'User-Agent': 'check_nextcloud/2.1'})
+            'User-Agent': 'check_nextcloud/2.2'})
         use_token = bool(token_ok and self.token)
         if auth:
             if use_token:
@@ -751,7 +751,7 @@ def main():
     p.add_argument('--ignore')
     p.add_argument('--ignore-core', action='store_true')
     p.add_argument('--cache', type=float, help='minutes (default 2, setup 60); 0 = off')
-    p.add_argument('-l', '--language', choices=['zh-tw', 'en'], default='zh-tw')
+    p.add_argument('-l', '--language', choices=['en', 'zh-tw'], default='en')
     p.add_argument('-h', '--help', action='help')
     a = p.parse_args()
     global LANG

@@ -17,7 +17,8 @@
 | [check_graylog_if](check_graylog_if/) | v1.2 | LibreNMS 主機 | bash | Graylog 最近 5 分鐘的索引失敗 |
 | [check_graylog_journal](check_graylog_journal/) | v1.1 | LibreNMS 主機 | bash | Graylog Journal 使用率 |
 | [check_pmg_queue](check_pmg_queue/) | v1.0 | LibreNMS 主機 | Python 3 | Proxmox Mail Gateway 的 Postfix 佇列筆數 |
-| [check_pve](check_pve/) | v1.0 | LibreNMS 主機 | Python 3 | Proxmox VE 節點與叢集：IO wait、CPU、記憶體、儲存、磁碟健康、服務、仲裁、ZFS、Ceph；可設連續 N 次才告警 (取代 check_pve.py) |
+| [check_pmg](check_pmg/) | v1.0 | LibreNMS 主機 | Python 3 | 透過 API 檢查 Proxmox Mail Gateway：服務、佇列、病毒碼、叢集、憑證、郵件量 (取代 check_pmg_queue) |
+| [check_pve](check_pve/) | v1.1 | LibreNMS 主機 | Python 3 | Proxmox VE 節點與叢集：IO wait、CPU、記憶體、儲存、磁碟健康、服務、仲裁、ZFS、Ceph；可設連續 N 次才告警 (取代 check_pve.py) |
 | [check_pve_cephosd](check_pve_cephosd/) | v1.1 | LibreNMS 主機 | Python 3 | Proxmox VE 節點上 down 的 Ceph OSD |
 | [check_udp_nmap](check_udp_nmap/) | v1.1 | LibreNMS 主機 | bash＋nmap | UDP 連接埠是否在聽 |
 | [check_diff_webhtml](check_diff_webhtml/) | v1.1 | LibreNMS 主機 | bash | 網頁內容是否被改動（已由 check_webdiff 取代） |
@@ -27,7 +28,7 @@
 | [check_strata](check_strata/) | v1.0 | LibreNMS 主機 | Python 3 | Strata LLM 推論 API 狀態、排隊數、上一筆請求效能 |
 | [check_comfyui](check_comfyui/) | v1.1 | LibreNMS 主機 | Python 3 | ComfyUI 狀態、使用的模型、VRAM、排隊數、上一張圖 |
 | [check_pyhs](check_pyhs/) | v1.1 | LibreNMS 主機 | Python 3 | TP-Link Kasa 6 孔智慧延長線各插座用電 |
-| [check_nextcloud](check_nextcloud/) | v2.1 | LibreNMS 主機 | Python 3 | Nextcloud 狀態、更新、剩餘空間、分享、活躍使用者、OPcache／APCu、主機負載、資料庫、設定檢查（取代 check_nextcloud.py） |
+| [check_nextcloud](check_nextcloud/) | v2.2 | LibreNMS 主機 | Python 3 | Nextcloud 狀態、更新、剩餘空間、分享、活躍使用者、OPcache／APCu、主機負載、資料庫、設定檢查（取代 check_nextcloud.py） |
 | [check_jt_waf_mgr](check_jt_waf_mgr/) | v1.3 | LibreNMS 主機 | Python 3 | jt-waf-mgr WAF 運作狀態：nginx、ModSecurity 封鎖模式、ModSecurity 模組與 nginx 更新、WAF 暫停、受管理規則被外部修改、事件收集、IP 封鎖清單、完整性 |
 
 check_graylog_*、check_pmg_queue、check_pve_cephosd、check_udp_nmap、check_diff_webhtml 原本放在 https://github.com/jasoncheng7115/it-scripts/tree/master/nagios_plugons ；同一處的 check_ext_ip 由重新撰寫的 check_extip 取代。
@@ -45,7 +46,7 @@ check_graylog_*、check_pmg_queue、check_pve_cephosd、check_udp_nmap、check_d
 - **NCPA 的執行身分**：Linux 是 `nagios`（`ncpa.cfg` 的 `[general]` `uid/gid`），Windows 是 LocalSystem。需要 root 的指令用 sudoers 只開放那一行，外掛內部 `sudo -n` 呼叫，不要用 `run_with_sudo` 讓整支外掛取得 root
 - **LibreNMS 端**呼叫 NCPA 外掛：Check Type 選 `ncpa`，Parameters 寫 `-t 'your-token' -M 'plugins/<檔名>' -a '<外掛參數>'`，不要寫 `-H`（LibreNMS 會自己帶）
 - **LibreNMS 主機上的外掛**放 `/usr/lib/nagios/plugins/`，檔名要以 `check_` 開頭，Check Type 會顯示成去掉 `check_` 的名稱
-- 有語系的外掛提供 `--lang zh-tw|en`，預設 zh-tw
+- 有語系的外掛提供 `--lang en|zh-tw`。新外掛預設英文，部分舊外掛仍預設 zh-tw，見各自的 README
 
 ## 新增外掛
 

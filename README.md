@@ -17,7 +17,8 @@ A collection of self-developed LibreNMS / Nagios-compatible monitoring plugins. 
 | [check_graylog_if](check_graylog_if/) | v1.2 | LibreNMS server | bash | Graylog indexing failures in the last 5 minutes |
 | [check_graylog_journal](check_graylog_journal/) | v1.1 | LibreNMS server | bash | Graylog Journal utilization |
 | [check_pmg_queue](check_pmg_queue/) | v1.0 | LibreNMS server | Python 3 | Postfix queue count on Proxmox Mail Gateway |
-| [check_pve](check_pve/) | v1.0 | LibreNMS server | Python 3 | Proxmox VE node and cluster: IO wait, CPU, memory, storage, disk health, services, quorum, ZFS, Ceph; alerts only after N consecutive checks (replaces check_pve.py) |
+| [check_pmg](check_pmg/) | v1.0 | LibreNMS server | Python 3 | Proxmox Mail Gateway through its API: services, queue, virus signatures, cluster, certificates, mail counts (replaces check_pmg_queue) |
+| [check_pve](check_pve/) | v1.1 | LibreNMS server | Python 3 | Proxmox VE node and cluster: IO wait, CPU, memory, storage, disk health, services, quorum, ZFS, Ceph; alerts only after N consecutive checks (replaces check_pve.py) |
 | [check_pve_cephosd](check_pve_cephosd/) | v1.1 | LibreNMS server | Python 3 | Ceph OSDs that are down on a Proxmox VE node |
 | [check_udp_nmap](check_udp_nmap/) | v1.1 | LibreNMS server | bash + nmap | Whether a UDP port is listening |
 | [check_diff_webhtml](check_diff_webhtml/) | v1.1 | LibreNMS server | bash | Whether web page content has changed (superseded by check_webdiff) |
@@ -27,7 +28,7 @@ A collection of self-developed LibreNMS / Nagios-compatible monitoring plugins. 
 | [check_strata](check_strata/) | v1.0 | LibreNMS server | Python 3 | Strata LLM inference API status, queue length, performance of the last request |
 | [check_comfyui](check_comfyui/) | v1.1 | LibreNMS server | Python 3 | ComfyUI status, models in use, VRAM, queue length, last image |
 | [check_pyhs](check_pyhs/) | v1.1 | LibreNMS server | Python 3 | Per-outlet power usage of a TP-Link Kasa 6-outlet smart power strip |
-| [check_nextcloud](check_nextcloud/) | v2.1 | LibreNMS server | Python 3 | Nextcloud status, updates, free space, shares, active users, OPcache/APCu, host load, database, setup checks (replaces check_nextcloud.py) |
+| [check_nextcloud](check_nextcloud/) | v2.2 | LibreNMS server | Python 3 | Nextcloud status, updates, free space, shares, active users, OPcache/APCu, host load, database, setup checks (replaces check_nextcloud.py) |
 | [check_jt_waf_mgr](check_jt_waf_mgr/) | v1.3 | LibreNMS server | Python 3 | jt-waf-mgr WAF health: nginx, ModSecurity blocking mode, ModSecurity module vs nginx updates, WAF paused, managed rules changed outside, event collector, IP block list, integrity |
 
 check_graylog_*, check_pmg_queue, check_pve_cephosd, check_udp_nmap and check_diff_webhtml were originally hosted at https://github.com/jasoncheng7115/it-scripts/tree/master/nagios_plugons ; check_ext_ip from the same folder is replaced by the rewritten check_extip.
@@ -45,7 +46,7 @@ Related articles:
 - **NCPA run-as user**: `nagios` on Linux (`uid/gid` under `[general]` in `ncpa.cfg`), LocalSystem on Windows. For commands that need root, allow only that one command in sudoers and call it with `sudo -n` inside the plugin. Do not use `run_with_sudo` to give the whole plugin root
 - **On the LibreNMS side**, to call an NCPA plugin: set Check Type to `ncpa` and Parameters to `-t 'your-token' -M 'plugins/<file name>' -a '<plugin arguments>'`. Do not include `-H` (LibreNMS adds it automatically)
 - **Plugins on the LibreNMS server** go in `/usr/lib/nagios/plugins/`. The file name must start with `check_`; the Check Type is shown as the name without the prefix
-- Plugins with localized output provide `--lang zh-tw|en`, defaulting to zh-tw
+- Plugins with localized output provide `--lang en|zh-tw`. New plugins default to English; some older ones still default to zh-tw, see each README
 
 ## Adding a plugin
 

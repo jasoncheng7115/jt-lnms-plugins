@@ -1,6 +1,6 @@
 English | [繁體中文](README_zh-TW.md)
 
-# check_nextcloud v2.1
+# check_nextcloud v2.2
 
 Monitors a Nextcloud server. One plugin; each service picks one aspect with `-C`:
 
@@ -67,7 +67,7 @@ Installed on the LibreNMS server as `/usr/lib/nagios/plugins/check_nextcloud`.
 | `--ignore` | — | Comma separated. `updates`: apps to skip; `setup`: skip items whose name or class name contains these words |
 | `--ignore-core` | — | `updates` ignores core updates (when staying on a major version on purpose) |
 | `--cache` | 2, `setup` 60 | Minutes to cache the result, 0 to disable |
-| `-l` | `zh-tw` | Output language, `zh-tw` or `en` |
+| `-l`, `--language` | `en` | Output language, `en` or `zh-tw` |
 
 Password precedence: `--password`, the `-a` auth file, the `NEXTCLOUD_PASSWORD` environment variable. When both a token and an account are given, `setup` uses the account and the other checks use the token.
 
@@ -167,6 +167,7 @@ An unreachable host and HTTP errors are CRITICAL; wrong or missing credentials a
 
 ## Changelog
 
+- **v2.2** (2026/12/25): messages are in English by default (was Traditional Chinese). Add `-l zh-tw` to keep Chinese messages
 - **v2.1** (2026/12/24): `setup` uses the endpoint that accepts delegated accounts. v2.0 claimed any ordinary account would do, which is wrong: it gets HTTP 403
 - **v2.0** (2026/12/24):
   - no check needs an admin account; new `--token-file`

@@ -1,6 +1,6 @@
 [English](README.md) | 繁體中文
 
-# check_nextcloud v2.1
+# check_nextcloud v2.2
 
 監測 Nextcloud 伺服器，一支外掛，每個服務用 `-C` 指定看哪一面：
 
@@ -67,7 +67,7 @@
 | `--ignore` | — | 逗號分隔。`updates`：不看這些 app；`setup`：忽略名稱或類別名稱含這些字的項目 |
 | `--ignore-core` | — | `updates` 不看核心更新（刻意停在某個大版本時） |
 | `--cache` | 2，`setup` 60 | 結果快取幾分鐘，0 是不快取 |
-| `-l` | `zh-tw` | 輸出語言，`zh-tw` 或 `en` |
+| `-l`、`--language` | `en` | 輸出語言，`en` 或 `zh-tw` |
 
 密碼的優先順序：`--password`、`-a` 認證檔、環境變數 `NEXTCLOUD_PASSWORD`。同時給 token 和帳號時，`setup` 用帳號，其他用 token。
 
@@ -175,6 +175,7 @@ NEXTCLOUD WARNING - 0 個錯誤、1 個警告（已忽略 2 項）（快取 12 �
 
 ## 版本紀錄
 
+- **v2.2** (2026/12/25)：訊息預設改為英文（原本是繁體中文）。要維持中文訊息請加 `-l zh-tw`
 - **v2.1** (2026/12/24)：`setup` 改用可以委派權限的端點。v2.0 寫一般帳號就能用是錯的，會得到 HTTP 403
 - **v2.0** (2026/12/24)：
   - 所有檢查都不需要管理員帳號；新增 `--token-file`

@@ -1,6 +1,6 @@
 English | [繁體中文](README_zh-TW.md)
 
-# check_pve v1.0
+# check_pve v1.1
 
 Checks Proxmox VE nodes and clusters through the PVE API: IO wait, CPU, memory, storage usage, disk SMART health, node services, cluster quorum, ZFS pool health and Ceph health. It only reads; it changes nothing on PVE.
 
@@ -69,7 +69,7 @@ Files searched in order: `/etc/librenms-checks/pve.ini`, `/etc/librenms/pve.ini`
 | `-f`, `--config` | see above | Credentials file |
 | `-k`, `--insecure` | — | Do not verify the TLS certificate (same as `insecure = yes`) |
 | `-t`, `--timeout` | 15 | Timeout in seconds per API call |
-| `--lang` | `zh-tw` | Message language: `zh-tw` or `en` |
+| `--lang` | `en` | Message language: `en` or `zh-tw` |
 
 ## What each mode checks
 
@@ -149,6 +149,7 @@ Differences from check_pve.py:
 
 ## Version history
 
+- v1.1 (2026-12-25): messages are in English by default (was Traditional Chinese). Add `--lang zh-tw` to keep Chinese messages
 - v1.0 (2026-12-21): first release. Rewrite of check_pve.py with `--consecutive`, credentials file, node found from the API, Traditional Chinese messages
 
 ## Author

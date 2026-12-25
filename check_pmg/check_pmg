@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""
+check_pmg - LibreNMS/Nagios check for Proxmox Mail Gateway through its API
+
+One login and one or two read-only requests per check; no agent on the PMG.
+
+Modes (-m):
+    services     every service PMG needs is running
+    queue        messages waiting in a Postfix queue
+    virusdb      age of the ClamAV daily signatures
+    cluster      nodes reachable and databases in sync
+    certificate  days until the API and SMTP certificates expire
+    mail         mail, spam and virus counts of the last hour
+
+Credentials are read from a file only (-f), never from the command line.
+
+Version: 1.0
+Author: Jason Cheng (Jason Tools) <jason@jason.tools>
+https://github.com/jasoncheng7115/jt-lnms-plugins
+
+Exit: 0 OK / 1 WARNING / 2 CRITICAL / 3 UNKNOWN
+"""
+
+import argparse
+import configparser
+import datetime
+import json
+import os
+import ssl
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = '1.0'
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+STATE = ('OK', 'WARNING', 'CRITICAL', 'UNKNOWN')
+CONFIG = '/etc/librenms-checks/pmg.ini'
+QUEUES = ('deferred', 'active', 'incoming', 'hold')
+DEFAULTS = {'queue': (20, 100), 'virusdb': (3, 7), 'certificate': (20, 6)}
+# Always running on a working PMG. The other services the API lists are timers,
+# or stay stopped until configured (fetchmail, chrony): those count only when failed.
+REQUIRED = ('postfix', 'pmg-smtp-filter', 'pmgpolicy', 'pmgdaemon', 'pmgproxy', 'pmgmirror', 'pmgtunnel',
+            'clamav-daemon', 'clamav-freshclam', 'postgres', 'rsyslog', 'ssh')
+LANG = 'en'
+
+
+def T(en, zh):
+    return zh if LANG == 'zh-tw' else en
+
+
+class Unknown(Exception):
+    pass
+
+
+class Down(Exception):
+    pass
+
+
+def clean(text):
+    return ' '.join(str(text).replace('|', '/').split())
+
+
+def yes(value):
+    return str(value).strip().lower() in ('1', 'yes', 'true', 'on')
+
+
+def load_config(path, host):
+    """[default] merged with the section named after the host."""
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(path, encoding='utf-8') as f:
+            if stat.S_IMODE(os.fstat(f.fileno()).st_mode) & stat.S_IRWXO:
+                raise Unknown(T('%s must not be readable by other users (chmod 600)',
+                                '%s 不能讓其他使用者讀取（chmod 600）') % path)
+            cp.read_file(f)
+    except OSError as e:
+        raise Unknown(T('cannot read the credentials file %s: %s', '讀不到認證檔 %s：%s') % (path, e.strerror))
+    except configparser.Error:
+        raise Unknown(T('%s is not a valid ini file', '%s 不是正確的 ini 檔') % path)
+    conf = {}
+    for section in ('default', host):
+        if cp.has_section(section):
+            conf.update(cp.items(section))
+    if not conf.get('user') or not conf.get('password'):
+        raise Unknown(T('no user and password for %s in %s', '%s 在 %s 沒有設定 user 和 password') % (host, path))
+    return conf
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Unknown(T('unexpected redirect to %s', '被重新導向到 %s') % clean(newurl.split('?')[0]))
+
+
+class PMG(object):
+    def __init__(self, a, conf):
+        host = a.host if ':' not in a.host else '[%s]' % a.host.strip('[]')
+        self.base = 'https://%s:%s/api2/json' % (host, a.port or conf.get('port') or 8006)
+        self.node = urllib.parse.quote(a.node, safe='')
+        self.timeout = a.timeout
+        try:
+            ctx = ssl.create_default_context(cafile=conf.get('ca') or None)
+        except (OSError, ssl.SSLError) as e:
+            raise Unknown(T('cannot load the CA file: %s', '無法載入 CA 檔：%s') % clean(e))
+        if a.insecure or yes(conf.get('insecure')):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                  urllib.request.HTTPSHandler(context=ctx), NoRedirect())
+        self.headers = {'User-Agent': 'check_pmg/' + VERSION}
+        user = conf['user'] if '@' in conf['user'] else conf['user'] + '@pmg'
+        d = self.call('/access/ticket', {'username': user, 'password': conf['password']})
+        if not isinstance(d, dict) or not d.get('ticket'):
+            raise Unknown(T('login failed', '登入失敗'))
+        self.headers['Cookie'] = 'PMGAuthCookie=' + urllib.parse.quote(d['ticket'], safe='')
+
+    def call(self, path, post=None):
+        body = urllib.parse.urlencode(post).encode('utf-8') if post else None
+        try:
+            with self.opener.open(urllib.request.Request(self.base + path, data=body, headers=self.headers),
+                                  timeout=self.timeout) as r:
+                return json.loads(r.read().decode('utf-8', 'replace')).get('data')
+        except urllib.error.HTTPError as e:
+            where = path.split('?')[0]
+            if e.code == 401:
+                raise Unknown(T('login refused (HTTP 401), check user and password',
+                                '登入被拒絕（HTTP 401），請檢查帳號密碼'))
+            if e.code == 403:
+                raise Unknown(T('HTTP 403 on %s - the user needs the Auditor role', 'HTTP 403：%s，使用者需要 Auditor 角色') % where)
+            raise Down('HTTP %d %s' % (e.code, where))
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ssl.SSLError):
+                raise Unknown(T('TLS error: %s (set ca, or insecure = yes)', 'TLS 錯誤：%s（設定 ca，或 insecure = yes）')
+                              % clean(getattr(e.reason, 'verify_message', '') or e.reason.reason or e.reason))
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.base[:-10], clean(e.reason)))
+        except OSError as e:
+            raise Down(T('cannot connect to %s: %s', '無法連線到 %s：%s') % (self.base[:-10], clean(e) or 'timeout'))
+        except (ValueError, AttributeError):
+            raise Unknown(T('%s did not return JSON', '%s 回傳的不是 JSON') % path.split('?')[0])
+
+    def rows(self, path):
+        d = self.call(path)
+        if not isinstance(d, list):
+            raise Unknown(T('unexpected answer from %s', '%s 的回應格式不對') % path.split('?')[0])
+        return d
+
+    def on_node(self, path):
+        return self.rows('/nodes/%s/%s' % (self.node, path))
+
+
+def grade(value, warn, crit):
+    return CRITICAL if value >= crit else WARNING if value >= warn else OK
+
+
+# ---- modes: each returns (code, message, perfdata) ---------------------------
+# The perfdata fields and their order must not change (RRD stores by position).
+
+def mode_services(c, a):
+    rows = dict((r.get('service'), r) for r in c.on_node('services'))
+    if not rows:
+        raise Unknown(T('no services returned', '沒有回傳任何服務'))
+    stopped, failed, running = [], [], []
+    for name in list(REQUIRED) + [s for s in a.service if s not in REQUIRED]:
+        if name in a.ignore_service:
+            continue
+        r = rows.get(name)
+        if r is None or r.get('unit-state') == 'not-found':
+            if name in a.service:
+                stopped.append(T('%s (not known to the PMG API)', '%s（PMG API 沒有這個服務）') % clean(name))
+        elif r.get('state') == 'running':
+            running.append(name)
+        else:
+            stopped.append('%s (%s)' % (name, clean(r.get('state'))))
+    checked = set(REQUIRED) | set(a.service) | set(a.ignore_service)
+    for name, r in sorted(rows.items()):
+        if name not in checked and r.get('active-state') == 'failed':
+            failed.append(clean(name))
+    code, parts = OK, []
+    if failed:
+        code = WARNING
+        parts.append(T('failed: ', '執行失敗：') + ', '.join(failed))
+    if stopped:
+        code = CRITICAL
+        parts.insert(0, T('not running: ', '沒有執行：') + ', '.join(stopped))
+    parts.append(T('%d services running: %s', '%d 個服務執行中：%s') % (len(running), ', '.join(running)))
+    return code, '; '.join(parts), ['running=%d;;;0' % len(running), 'stopped=%d;;1;0' % len(stopped),
+                                    'failed=%d;1;;0' % len(failed)]
+
+
+def mode_queue(c, a):
+    rows = c.on_node('postfix/qshape?queue=' + a.queue)
+    total, top = None, []
+    for r in rows:
+        if r.get('domain') == 'TOTAL':
+            total = int(r['total'])
+        else:
+            top.append((int(r.get('total') or 0), clean(r.get('domain'))))
+    if total is None:
+        raise Unknown(T('no total returned for the %s queue', '%s 佇列沒有回傳總數') % a.queue)
+    msg = T('%d messages in the %s queue', '%d 封郵件在 %s 佇列') % (total, a.queue)
+    if total and top:
+        msg += T('; most for: ', '；最多的收件網域：') + ', '.join('%s %d' % (d, n) for n, d in sorted(top, reverse=True)[:3])
+    return grade(total, a.warning, a.critical), msg, ['queue=%d;%g;%g;0' % (total, a.warning, a.critical)]
+
+
+def mode_virusdb(c, a):
+    daily = [r for r in c.on_node('clamav/database') if r.get('name') == 'daily']
+    if not daily:
+        return CRITICAL, T('ClamAV has no daily signatures', 'ClamAV 沒有每日病毒碼'), []
+    # For example: 24 Dec 2026 06-26 +0000
+    built = datetime.datetime.strptime(daily[0]['build_time'], '%d %b %Y %H-%M %z')
+    age = max(0.0, (time.time() - built.timestamp()) / 86400)
+    msg = T('ClamAV signatures %s are %.1f days old', 'ClamAV 病毒碼 %s，已 %.1f 天') % (clean(daily[0].get('version')), age)
+    return (grade(age, a.warning, a.critical), msg,
+            ['age_days=%.2f;%g;%g;0' % (age, a.warning, a.critical), 'signatures=%d;;;0' % int(daily[0].get('nsigs') or 0)])
+
+
+def mode_cluster(c, a):
+    rows = c.rows('/config/cluster/status?list_single_node=1')
+    bad, late = [], []
+    for r in rows:
+        name = clean(r.get('name'))
+        if r.get('conn_error'):
+            bad.append(name)
+        elif not r.get('insync', 1):
+            late.append(name)
+    code, parts = OK, []
+    if a.nodes and len(rows) < a.nodes:
+        code = CRITICAL
+        parts.append(T('expected %d nodes, found %d', '應有 %d 個節點，只有 %d 個') % (a.nodes, len(rows)))
+    if bad:
+        code = CRITICAL
+        parts.append(T('not reachable: ', '無法連線：') + ', '.join(bad))
+    if late:
+        code = max(code, WARNING)
+        parts.append(T('database not in sync: ', '資料庫未同步：') + ', '.join(late))
+    if not parts:
+        parts.append(T('single node, not in a cluster', '單一節點，未加入叢集') if len(rows) == 1 and rows[0].get('type') == '-'
+                     else T('%d nodes reachable and in sync', '%d 個節點都連得到且已同步') % len(rows))
+    return code, '; '.join(parts), ['nodes=%d;;;0' % len(rows), 'unreachable=%d;;1;0' % len(bad), 'not_synced=%d;1;;0' % len(late)]
+
+
+def mode_certificate(c, a):
+    left = sorted(((float(r['notafter']) - time.time()) / 86400, clean(r.get('filename')))
+                  for r in c.on_node('certificates/info') if r.get('notafter'))
+    if not left:
+        raise Unknown(T('no certificates returned', '沒有回傳任何憑證'))
+    days = left[0][0]
+    code = CRITICAL if days <= a.critical else WARNING if days <= a.warning else OK
+    return (code, T('days left: ', '剩餘天數：') + ', '.join('%s %.0f' % (n, d) for d, n in left),
+            ['cert_days=%.1f;%g;%g' % (days, a.warning, a.critical)])
+
+
+def mode_mail(c, a):
+    rows = c.rows('/statistics/recent?hours=1&timespan=1800')
+    s = dict((k, sum(float(r.get(k) or 0) for r in rows))
+             for k in ('count_in', 'count_out', 'spam_in', 'virus_in', 'count', 'ptimesum'))
+    avg = s['ptimesum'] / s['count'] if s['count'] else 0.0
+    msg = T('last hour: %d in, %d out, %d spam, %d viruses, %.1f s to process a message',
+            '最近一小時：收 %d、寄 %d、垃圾郵件 %d、病毒 %d，每封處理 %.1f 秒') % (
+                s['count_in'], s['count_out'], s['spam_in'], s['virus_in'], avg)
+    code = OK
+    if a.critical is not None and avg >= a.critical:
+        code = CRITICAL
+    elif a.warning is not None and avg >= a.warning:
+        code = WARNING
+    limits = ';'.join('' if v is None else '%g' % v for v in (a.warning, a.critical))
+    return code, msg, ['mail_in=%d;;;0' % s['count_in'], 'mail_out=%d;;;0' % s['count_out'], 'spam_in=%d;;;0' % s['spam_in'],
+                       'virus_in=%d;;;0' % s['virus_in'], 'process_time=%.2fs;%s;0' % (avg, limits)]
+
+
+MODES = {'services': mode_services, 'queue': mode_queue, 'virusdb': mode_virusdb, 'cluster': mode_cluster,
+         'certificate': mode_certificate, 'mail': mode_mail}
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(description='Check Proxmox Mail Gateway through its API')
+    p.add_argument('-H', '--host', required=True)
+    p.add_argument('-m', '--mode', required=True, choices=sorted(MODES))
+    p.add_argument('-P', '--port', type=int, help='default 8006')
+    p.add_argument('-f', '--config', default=CONFIG, help='credentials file (default %(default)s)')
+    p.add_argument('-k', '--insecure', action='store_true', help='do not verify the certificate')
+    p.add_argument('-n', '--node', default='localhost', help='cluster node to ask about (default: the host itself)')
+    p.add_argument('-q', '--queue', choices=QUEUES, default='deferred')
+    p.add_argument('--service', action='append', default=[], metavar='NAME', help='must be running too; repeatable')
+    p.add_argument('--ignore-service', action='append', default=[], metavar='NAME', help='repeatable')
+    p.add_argument('--nodes', type=int, help='expected number of cluster nodes')
+    p.add_argument('-w', '--warning', type=float)
+    p.add_argument('-c', '--critical', type=float)
+    p.add_argument('-t', '--timeout', type=float, default=20)
+    p.add_argument('--lang', choices=['en', 'zh-tw'], default='en')
+    p.add_argument('-V', '--version', action='version', version='check_pmg ' + VERSION)
+    a = p.parse_args(argv)
+    if a.mode in DEFAULTS:
+        w, c = DEFAULTS[a.mode]
+        a.warning = w if a.warning is None else a.warning
+        a.critical = c if a.critical is None else a.critical
+    return a
+
+
+def main(argv=None):
+    global LANG
+    try:
+        a = parse(argv)
+    except SystemExit as e:
+        return UNKNOWN if e.code else OK
+    LANG = a.lang
+    perf = []
+    try:
+        code, msg, perf = MODES[a.mode](PMG(a, load_config(a.config, a.host)), a)
+    except Down as e:
+        code, msg = CRITICAL, str(e)
+    except Unknown as e:
+        code, msg = UNKNOWN, str(e)
+    except Exception as e:      # never a traceback: it could show credentials
+        code, msg = UNKNOWN, T('unexpected data (%s)', '資料格式不符（%s）') % type(e).__name__
+    print('%s - %s%s' % (STATE[code], clean(msg), ' | ' + ' '.join(perf) if perf else ''))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

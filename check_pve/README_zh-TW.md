@@ -1,6 +1,6 @@
 [English](README.md) | 繁體中文
 
-# check_pve v1.0
+# check_pve v1.1
 
 透過 PVE API 檢查 Proxmox VE 節點與叢集：IO wait、CPU、記憶體、儲存使用率、磁碟 SMART 健康、節點服務、叢集仲裁、ZFS 集區健康與 Ceph 健康。只讀取，不會改動 PVE 上的任何設定。
 
@@ -69,7 +69,7 @@ port = 8007
 | `-f`、`--config` | 見上方 | 認證檔 |
 | `-k`、`--insecure` | — | 不驗證 TLS 憑證 (等同 `insecure = yes`) |
 | `-t`、`--timeout` | 15 | 每次 API 呼叫的逾時秒數 |
-| `--lang` | `zh-tw` | 訊息語言：`zh-tw` 或 `en` |
+| `--lang` | `en` | 訊息語言：`en` 或 `zh-tw` |
 
 ## 各模式檢查內容
 
@@ -104,13 +104,13 @@ LibreNMS 每 5 分鐘檢查一次服務，`--consecutive 3` 大約會把問題�
 在 PVE 節點的設備新增服務，Check Type 選 `pve`：
 
 ```text
--m io_wait -w 5 -c 10 --consecutive 3
--m storage --name ceph1 -w 65 -c 70
--m disk-health
--m services
--m cluster
--m zfs-health
--m ceph-health
+-m io_wait -w 5 -c 10 --consecutive 3 --lang zh-tw
+-m storage --name ceph1 -w 65 -c 70 --lang zh-tw
+-m disk-health --lang zh-tw
+-m services --lang zh-tw
+-m cluster --lang zh-tw
+-m zfs-health --lang zh-tw
+-m ceph-health --lang zh-tw
 ```
 
 `cluster` 和 `ceph-health` 檢查的是整個叢集，放在一個節點就夠了。
@@ -149,6 +149,7 @@ LibreNMS 每 5 分鐘檢查一次服務，`--consecutive 3` 大約會把問題�
 
 ## 版本紀錄
 
+- v1.1 (2026-12-25)：訊息預設改為英文 (原本是繁體中文)。要維持中文訊息請加 `--lang zh-tw`
 - v1.0 (2026-12-21)：第一版。改寫 check_pve.py，新增 `--consecutive`、認證檔、從 API 找出節點、繁體中文訊息
 
 ## 作者
